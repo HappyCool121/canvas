@@ -40,6 +40,19 @@ A failed plan answer keeps its prompt, original model, and account. **Retry answ
 
 Plan models come from the active account's live catalog. Image input is available when Canvas's bundled catalog identifies the model as vision-capable. Canvas sends the branch to the Responses API and displays the answer after the stream completes. [OpenAI integration guide](https://developers.openai.com/siwc/token-sharing-open-source)
 
+## Use ChatGPT through Chat On Steroids
+
+[Chat On Steroids](https://github.com/totec448-spec/chat-on-steroids) (CoS) is a separate desktop app that drives ChatGPT chats in your browser. Canvas can send branches to it as one more answer route:
+
+1. In Chat On Steroids, open **Settings → General → For developers** and turn on **Local control API** and **Allow actions**. Open its model picker once so it reads your ChatGPT models.
+2. In Canvas provider settings, choose **Connect Chat On Steroids**. Then pick a model from the **Chat On Steroids** group in the composer.
+
+Canvas reads CoS's per-launch token from its app-data folder (`control-api/` under `~/Library/Application Support/Chat On Steroids` on macOS, `%APPDATA%\Chat On Steroids` on Windows, `~/.config/Chat On Steroids` on Linux, or the `chat-on-steroids` folder when CoS runs from source). `CANVAS_COS_DIR` names that `control-api` folder directly. The token stays in the Canvas server and is never shown or saved.
+
+A follow-up down from a CoS answer continues the same ChatGPT chat with just the new prompt. A side branch, an edited prompt or a branch cut loose opens a new chat whose first message carries the branch (up to 64,000 characters; longer branches need **Branch off → Summarize it**). Answers are text only, report no token usage, and may take up to 30 minutes. A retry after a reload waits for the same message instead of sending it twice. CoS adds its own instructions to each message and may use its own tools under the permissions you set there; Canvas shows only the final answer. Read CoS's [usage notice](https://github.com/totec448-spec/chat-on-steroids#responsible-use-and-provider-rules) before connecting.
+
+CoS's control API returns only the first 4,000 characters of an answer unless the build also offers `GET /v1/sessions/{id}/messages/{messageId}/text`; a longer answer from such a build is saved cut and marked.
+
 ## Providers
 
 For API-key and local connections, Canvas speaks the OpenAI Chat Completions API, which most providers offer. Anthropic and Google Gemini are reached through their official OpenAI-compatible endpoints. The list follows the providers supported by [pi](https://github.com/earendil-works/pi).
@@ -195,7 +208,7 @@ npm run test:e2e
 ### Structure
 
 - `shared/`: conversation types, ancestry, link kinds, placement, token estimates, recovery, the provider presets (`providers.ts`) and the bundled model catalog (`catalog.json`, refreshed by `scripts/update-catalog.ts`).
-- `server/`: local HTTP API, config, in-memory keys, the OpenAI-compatible adapter (`provider.ts`) and catalog lookups. `server/workspace.ts` holds serialized filesystem storage and idempotent import receipts.
+- `server/`: local HTTP API, config, in-memory keys, the OpenAI-compatible adapter (`provider.ts`) and catalog lookups. `server/workspace.ts` holds serialized filesystem storage and idempotent import receipts. `server/chatgpt-plan/` signs in to a ChatGPT plan; `server/cos/` is the Chat On Steroids bridge.
 - `src/`: bubble graph and force layout (`physics.ts`), top bar, reading panel, composer, context meter, sidebar, provider dialog, image handling and the API repository (with a retained IndexedDB import adapter).
 - `tests/`: domain, disk/browser storage, API and browser acceptance. `node --import tsx tests/profile-layout.ts` writes collision profiling evidence to `output/layout-profile.json`.
 

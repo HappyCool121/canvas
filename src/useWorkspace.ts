@@ -16,10 +16,11 @@ import {
   summarizeBranch,
   type PlacementRect,
 } from "../shared/graph";
-import { CHATGPT_PLAN, LEGACY_MODEL, LEGACY_PROVIDER, type ModelInfo } from "../shared/models";
+import { CHATGPT_PLAN, COS, COS_FRESH_ID, LEGACY_MODEL, LEGACY_PROVIDER, type ModelInfo } from "../shared/models";
 import type {
   Canvas,
   ChatMessage,
+  CoSLink,
   Completion,
   ImageRef,
   TextFileRef,
@@ -209,7 +210,8 @@ export function useWorkspace(models: ModelInfo[]) {
       const provider = answer?.provider ?? LEGACY_PROVIDER;
       const model = answer?.model ?? LEGACY_MODEL;
       // Models the catalog doesn't describe may see images; the provider decides.
-      const vision = provider === CHATGPT_PLAN || (modelList.current.find((m) => m.provider === provider && m.id === model)?.vision ?? true);
+      // Chat On Steroids sends text only.
+      const vision = provider !== COS && (provider === CHATGPT_PLAN || (modelList.current.find((m) => m.provider === provider && m.id === model)?.vision ?? true));
       // A summary from "New chat" summarizes messages on the canvas it was copied from.
       const sourceId = answer?.summary?.canvasId;
       const source = sourceId ? data.current.find((c) => c.id === sourceId) : canvas;
@@ -231,6 +233,20 @@ export function useWorkspace(models: ModelInfo[]) {
         ),
       );
       if (controller.signal.aborted || unloading.current) return;
+      // A Chat On Steroids attempt is named before it is sent, so a retry after
+      // a reload waits for the same message instead of sending it again.
+      let steroids: { inputId: string; cos?: CoSLink } | undefined;
+      if (provider === COS) {
+        const inputId = answer?.cos?.inputId ?? crypto.randomUUID();
+        if (!answer?.cos?.inputId && !(await update(canvasId, (c) => patchMessage(c, answerId, { cos: { inputId } }))))
+          throw new Error("The prompt could not be saved. No inference request was sent. Retry after fixing local storage.");
+        // The prompt's parent answer, when its chat may be continued.
+        const prompt = answer?.summary ? undefined : canvas.messages.find((m) => m.id === answer?.parentId);
+        const parent = canvas.messages.find((m) => m.id === prompt?.parentId);
+        const link = parent?.role === "assistant" && parent.provider === COS && parent.cos?.sessionId ? parent.cos : undefined;
+        steroids = { inputId, ...(link ? { cos: { sessionId: link.sessionId, messageId: link.messageId, digest: link.digest } } : {}) };
+        if (controller.signal.aborted || unloading.current) return;
+      }
       setChatRequest((previous) => ({ canvasId, sequence: (previous?.sequence ?? 0) + 1 }));
       const response = await api<Completion>("/api/chat", {
         method: "POST",
@@ -242,6 +258,7 @@ export function useWorkspace(models: ModelInfo[]) {
           model,
           profileId: answer?.profileId,
           ...(answer?.reasoning ? { reasoning: answer.reasoning } : {}),
+          ...steroids,
           messages,
         }),
       });
@@ -252,6 +269,7 @@ export function useWorkspace(models: ModelInfo[]) {
           content: response.content,
           truncated: response.finishReason === "length",
           usage: response.usage,
+          ...(response.cos ? { cos: response.cos } : {}),
           completedAt: Date.now(),
           error: undefined,
           errorCode: undefined,
@@ -345,6 +363,8 @@ export function useWorkspace(models: ModelInfo[]) {
       !(await update(canvasId, (c) =>
         patchMessage(c, answerId, {
           status: "pending", error: undefined, errorCode: undefined,
+          // An attempt that definitely failed used up its outbox id.
+          ...(answer.provider === COS && COS_FRESH_ID.has(answer.errorCode ?? "") ? { cos: undefined } : {}),
           ...(route ? {
             provider: route.provider, model: route.id, profileId: route.profileId,
             // A level the new route doesn't offer falls back to its default.

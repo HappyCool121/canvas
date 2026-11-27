@@ -2339,6 +2339,75 @@ test("ChatGPT plan and API keys coexist, and plan retries stay on their saved ac
   }
 });
 
+test("Chat On Steroids answers through its chats: follow-ups continue a chat, branches open new ones, and a reload never sends twice", { timeout: 90_000 }, async () => {
+  const { context, page, errors } = await newPage(browser, "/test/reset?key=none&cos=1");
+  const posts = async () => (await fetch(origin + "/test/cos/posts")).json();
+  try {
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Connect a provider to send" }).click();
+    const dialog = page.getByRole("dialog", { name: "Connect a provider." });
+    const card = dialog.getByRole("region", { name: "Use ChatGPT through Chat On Steroids" });
+    await card.getByText("Turn on Local control API and Allow actions.").waitFor();
+    await card.getByRole("button", { name: "Connect Chat On Steroids" }).click();
+    await card.getByText("Connected", { exact: true }).waitFor();
+    await card.getByRole("button", { name: "Check again" }).waitFor();
+    await page.screenshot({ path: "output/playwright/cos-connected.png" });
+    await dialog.getByRole("button", { name: "Close provider settings" }).click();
+    await page.getByRole("button", { name: "Chat On Steroids connected" }).waitFor();
+    await page.getByRole("button", { name: "Model: GPT-6" }).waitFor();
+    await page.getByText("Using ChatGPT through Chat On Steroids").waitFor();
+
+    await send(page, "Hello", 1);
+    await page.locator('[data-role="assistant"][data-status="complete"]').getByText("Answer to: Hello").waitFor();
+    let [saved] = await savedCanvas(page);
+    const first = saved.messages.find((m) => m.role === "assistant");
+    assert.equal(first.provider, "cos");
+    assert.equal(first.model, "gpt-6");
+    assert.match(first.cos.digest, /^[0-9a-f]{64}$/);
+
+    // Down from the answer: the same ChatGPT chat gets only the new prompt.
+    await selectMessage(page, first.id);
+    await send(page, "More", 2);
+    // Beside it: a new chat with the branch folded into its first message.
+    await selectMessage(page, first.id);
+    await send(page, "Instead", 3);
+    let sent = await posts();
+    assert.deepEqual(sent.map((p) => [p.sessionId ?? null, p.text.split("\n").at(-1)]), [
+      [null, "Hello"], [sent[0].id, "More"], [null, "Instead"],
+    ]);
+    assert.match(sent[2].text, /^This conversation continues from Canvas/);
+
+    // A reload while ChatGPT writes leaves the answer retryable, and the retry
+    // waits for that same message.
+    await fetch(origin + "/test/cos/hold", { method: "POST" });
+    await page.getByRole("textbox", { name: "Your prompt" }).fill("Held");
+    await page.getByRole("button", { name: "Send prompt" }).click();
+    await page.waitForFunction(async () => (await (await fetch("/test/cos/posts")).json()).length === 4);
+    await page.waitForTimeout(300);
+    await page.reload();
+    const interrupted = page.locator('[data-role="assistant"][data-status="interrupted"]');
+    await interrupted.waitFor();
+    // Close the reader so the whole map, and the bubble's Retry, is reachable.
+    await deselect(page);
+    await page.getByRole("button", { name: "Fit to view" }).click();
+    await page.waitForTimeout(400);
+    await interrupted.getByRole("button", { name: "Retry answer" }).click();
+    await page.waitForTimeout(300);
+    await fetch(origin + "/test/cos/release", { method: "POST" });
+    await page.locator('[data-role="assistant"][data-status="complete"]').getByText("Held answer to: Held").waitFor();
+    sent = await posts();
+    assert.equal(sent.length, 4);
+    assert.equal(sent[3].sessionId, sent[2].id);
+    [saved] = await savedCanvas(page);
+    const answers = saved.messages.filter((m) => m.role === "assistant");
+    assert.deepEqual(answers.map((m) => m.cos.sessionId), [sent[0].id, sent[0].id, sent[2].id, sent[2].id]);
+    assert.ok(answers.every((m) => m.status === "complete" && !m.cos.inputId));
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
 test("sidebar renames, files into folders, deletes and imports canvases", { timeout: 90_000 }, async () => {
   const { context, page, errors } = await open();
   try {

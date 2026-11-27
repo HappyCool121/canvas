@@ -13,7 +13,7 @@ import {
   X,
 } from "lucide-react";
 import type { Canvas, Message } from "../shared/types";
-import { CHATGPT_PLAN, CHATGPT_USAGE_URL, MODEL_ID, effortLabel, modelKey, unknownModel, type ModelInfo } from "../shared/models";
+import { CHATGPT_PLAN, CHATGPT_USAGE_URL, COS, COS_NAME, MODEL_ID, effortLabel, modelKey, unknownModel, type ModelInfo } from "../shared/models";
 import { groupAttachments, isImageFile, MAX_IMAGES, documentLabel, Thumbnail } from "./images";
 import { plainText } from "./Markdown";
 import { FileChips } from "./Files";
@@ -46,7 +46,7 @@ function ModelMenu({
     : models;
   const groups = [...new Set(shown.map((m) => m.providerName))];
   const typed = query.trim();
-  const custom = MODEL_ID.test(typed) && !models.some((m) => m.provider !== CHATGPT_PLAN && m.id === typed) ? providers : [];
+  const custom = MODEL_ID.test(typed) && !models.some((m) => m.provider !== CHATGPT_PLAN && m.provider !== COS && m.id === typed) ? providers : [];
   const choose = (option: ModelInfo) => {
     onModel(option);
     setOpen(false);
@@ -493,6 +493,9 @@ export function Composer({
         <div className="composer-notes">
           {plan && connected && <p className="plan-route">
             Using ChatGPT plan <a href={CHATGPT_USAGE_URL} target="_blank" rel="noreferrer">Manage usage</a>
+          </p>}
+          {model.provider === COS && connected && <p className="plan-route">
+            Using ChatGPT through {COS_NAME}
           </p>}
           {preparing && (
             <button type="button" className="attachment-progress" onClick={onCancelPreparation} aria-label="Cancel attachment preparation">

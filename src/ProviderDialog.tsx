@@ -5,6 +5,7 @@ import type { PlanIssue, ProvidersState } from "../shared/types";
 import type { Preset } from "../shared/providers";
 import { CHATGPT_USAGE_URL } from "../shared/models";
 import { ChatGPTPlanSettings, PLAN_PATH } from "./ChatGPTPlanSettings";
+import { CoSSettings } from "./CoSSettings";
 
 const SOURCE = { env: "from .env", session: "this session", saved: "local, remembered" };
 const placeholder = (url: string) => /\{[^}]*\}/.test(url);
@@ -15,6 +16,7 @@ export function ProviderDialog({
   onClose,
   onRefreshModels,
   catalogIssue,
+  cosIssue,
   recovery,
 }: {
   state: ProvidersState;
@@ -22,9 +24,10 @@ export function ProviderDialog({
   onClose: () => void;
   onRefreshModels: () => void;
   catalogIssue?: PlanIssue;
+  cosIssue?: PlanIssue;
   recovery?: { profileId?: string; reconsent?: boolean };
 }) {
-  const keyConnections = state.connected.flatMap(c => c.source === "plan" ? [] : [{ ...c, source: c.source }]);
+  const keyConnections = state.connected.flatMap(c => c.source === "plan" || c.source === "cos" ? [] : [{ ...c, source: c.source }]);
   const connected = new Set(keyConnections.map(c => c.id));
   const welcomeId = state.chatGPTPlan?.welcomeId;
   const [presetId, setPresetId] = useState(
@@ -105,6 +108,7 @@ export function ProviderDialog({
         <p>Bring an API key from any provider below, or point Canvas at a local or OpenAI-compatible server. Each provider bills your own account.</p>
         {state.chatGPTPlan && <ChatGPTPlanSettings key={recovery?.profileId} plan={state.chatGPTPlan} catalogIssue={catalogIssue}
           recovery={recovery} onChange={onChange} onRefreshModels={onRefreshModels} />}
+        {state.cos && <CoSSettings cos={state.cos} catalogIssue={cosIssue} onChange={onChange} onRefreshModels={onRefreshModels} />}
         {keyConnections.length > 0 && (
           <ul className="connected-providers" aria-label="Connected providers">
             {keyConnections.map((c) => (

@@ -3,12 +3,13 @@ import { checkImageBudget, MAX_IMAGES, MAX_REQUEST_BYTES } from "../shared/attac
 import express from "express";
 import { createWorkspace, intactGraph, validId, validCanvas } from "./workspace";
 import { validColorsPreference, validFoldersPreference, FOLDERS_KEY, COLORS_KEY } from "../shared/folders";
-import type { ChatMessage, ProviderConnection, ProvidersState } from "../shared/types";
+import type { ChatMessage, CoSLink, ProviderConnection, ProvidersState } from "../shared/types";
 import { ApiError, openAICompatible, type ConnectionSettings, type ProviderAdapter } from "./provider";
 import { catalogIds, modelInfo } from "./catalog";
 import type { EnvConnection } from "./config";
-import { CHATGPT_PLAN, LEGACY_MODEL, LEGACY_PROVIDER, MODEL_ID, REASONING_KEY, validReasoning, validReasoningPreference } from "../shared/models";
+import { CHATGPT_PLAN, COS, COS_NAME, LEGACY_MODEL, LEGACY_PROVIDER, MODEL_ID, REASONING_KEY, validReasoning, validReasoningPreference, type ModelInfo } from "../shared/models";
 import { planIssue, type ChatGPTPlan } from "./chatgpt-plan";
+import { cosDisconnected, cosIssue, type CoSBridge } from "./cos";
 import { RESOURCE, revoked } from "./chatgpt-plan/protocol";
 import { PRESETS, presetById, unfinishedBaseUrl, type Preset } from "../shared/providers";
 
@@ -73,8 +74,8 @@ type Connection = {
   models?: Promise<string[]>;
 };
 // Saved per provider in preferences.json: never a key, only the address, and
-// whether a keyless local server should reconnect at startup.
-type Saved = Record<string, { baseUrl?: string; keyless?: boolean }>;
+// whether a keyless local server (or Chat On Steroids) should reconnect at startup.
+type Saved = Record<string, { baseUrl?: string; keyless?: boolean; enabled?: boolean }>;
 const SAVED_KEY = "canvas.providers";
 
 type Options = {
@@ -86,7 +87,17 @@ type Options = {
   timeoutMs?: number;
   dataDir?: string;
   chatGPTPlan?: ChatGPTPlan;
+  // Chat On Steroids, reached through its local control API.
+  cos?: CoSBridge;
+  // How long an answer through Chat On Steroids may take.
+  cosWaitMs?: number;
 };
+// A Chat On Steroids answer's link, as the browser saved it. One that doesn't
+// look right is ignored: the prompt then opens a new chat.
+const COS_LINK = { sessionId: /^[0-9a-z-]{8,64}$/, messageId: /^[^\x00-\x1f]{1,512}$/, digest: /^[0-9a-f]{64}$/ };
+const validCoSLink = (value: unknown): value is CoSLink => !!value && typeof value === "object" && !Array.isArray(value) &&
+  Object.entries(value).every(([key, field]) => key in COS_LINK && typeof field === "string" && COS_LINK[key as keyof typeof COS_LINK].test(field));
+const INPUT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export function createApp({
   fetcher = fetch,
   adapter = (preset, settings) => openAICompatible(preset, settings, fetcher),
@@ -94,6 +105,8 @@ export function createApp({
   timeoutMs = 300_000,
   dataDir,
   chatGPTPlan,
+  cos,
+  cosWaitMs = 30 * 60_000,
 }: Options = {}) {
   const app = express();
   app.disable("x-powered-by");
@@ -116,6 +129,7 @@ export function createApp({
       if (preset?.keyless && entry.keyless && entry.baseUrl && !connections.has(id))
         connect(preset, { baseUrl: entry.baseUrl }, "saved");
     }
+    if (cos && saved[COS]?.enabled) void cos.connect(AbortSignal.timeout(5_000)).catch(() => {});
   }).catch(() => {});
   const remember = (id: string, entry: Saved[string] | undefined) => {
     saved = { ...saved };
@@ -129,11 +143,14 @@ export function createApp({
     const connected: ProviderConnection[] = [...connections.values()].map(({ preset, settings, source }) => ({ id: preset.id, source, baseUrl: settings.baseUrl }));
     if (plan?.accounts.some(account => account.id === plan.activeId && account.status === "connected"))
       connected.push({ id: CHATGPT_PLAN, source: "plan", baseUrl: RESOURCE });
+    const cosState = cos?.state();
+    if (cosState?.status === "connected") connected.push({ id: COS, source: "cos", baseUrl: "http://127.0.0.1" });
     return {
       presets: PRESETS,
       connected,
       savedBaseUrls: Object.fromEntries(Object.entries(saved).flatMap(([id, entry]) => (entry.baseUrl ? [[id, entry.baseUrl]] : []))),
       ...(plan ? { chatGPTPlan: plan } : {}),
+      ...(cosState ? { cos: cosState } : {}),
     };
   };
   // Live model lists filtered to the catalog's chat models, or the catalog when
@@ -177,17 +194,45 @@ export function createApp({
   app.use("/api", (req, res, next) => req.path.startsWith("/workspace/attachments/") ? next() : express.json({ limit: MAX_REQUEST_BYTES })(req, res, next));
   app.use(["/api/providers", "/api/models", "/api/chat"], (_req, _res, next) => void restored.then(() => next()));
 
-  app.get("/api/providers", (_req, res) => res.json(state()));
+  // Chat On Steroids can start or stop at any time, so its status is read again.
+  const cosRefresh = () => cos?.refresh(AbortSignal.timeout(3_000)).catch(() => {});
+  app.get("/api/providers", async (_req, res) => {
+    await cosRefresh();
+    res.json(state());
+  });
   app.get("/api/models", async (_req, res) => {
-    const [lists, plan] = await Promise.all([
+    const [lists, plan, steroids] = await Promise.all([
       Promise.all([...connections.values()].map(async connection =>
         (await modelIds(connection)).map(id => modelInfo(connection.preset, id)).sort((a, b) => a.label.localeCompare(b.label)),
       )),
       chatGPTPlan?.models(AbortSignal.timeout(15_000))
         .then(models => ({ models, planIssue: undefined }), error => ({ models: [], planIssue: planIssue(error) })),
+      cos?.state().enabled
+        ? cos.models(AbortSignal.timeout(10_000)).then(models => ({ models, cosIssue: undefined }), error => ({ models: [] as ModelInfo[], cosIssue: cosIssue(error) }))
+        : undefined,
     ]);
-    res.json({ models: [...lists.flat(), ...(plan?.models ?? [])], planIssue: plan?.planIssue });
+    res.json({ models: [...lists.flat(), ...(plan?.models ?? []), ...(steroids?.models ?? [])], planIssue: plan?.planIssue, cosIssue: steroids?.cosIssue });
   });
+  if (cos) {
+    const cosPath = `/api/providers/${COS}`;
+    app.get(cosPath, async (_req, res) => {
+      await cosRefresh();
+      res.json(state());
+    });
+    // Connecting is the person's choice: Canvas reads CoS's endpoint only after it.
+    // A connection that can't be made yet stays enabled and says why.
+    app.post(cosPath, async (_req, res) => {
+      await cos.connect(AbortSignal.timeout(5_000)).catch(() => {});
+      await remember(COS, { enabled: true });
+      res.json(state());
+    });
+    app.delete(cosPath, async (_req, res) => {
+      cos.disconnect();
+      for (const { controller, provider } of active.values()) if (provider === COS) controller.abort(cosDisconnected());
+      await remember(COS, undefined);
+      res.json(state());
+    });
+  }
   if (chatGPTPlan) {
     const planPath = `/api/providers/${CHATGPT_PLAN}`;
     const id = (value: unknown) => {
@@ -329,6 +374,8 @@ export function createApp({
       model = LEGACY_MODEL,
       profileId,
       reasoning,
+      cos: cosLink,
+      inputId,
     } = req.body || {};
     const validId = (id: unknown) =>
       typeof id === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(id);
@@ -341,7 +388,8 @@ export function createApp({
       !Array.isArray(messages) ||
       !messages.length ||
       !messages.every(validMessage) ||
-      messages.at(-1).role !== "user"
+      messages.at(-1).role !== "user" ||
+      (providerId === COS && (typeof inputId !== "string" || !INPUT_ID.test(inputId)))
     ) {
       next(
         new ApiError(
@@ -353,9 +401,12 @@ export function createApp({
       return;
     }
     const plan = providerId === CHATGPT_PLAN ? chatGPTPlan : undefined;
+    const steroids = providerId === COS ? cos : undefined;
     const preset = presetById(providerId);
     if (providerId === CHATGPT_PLAN && (!plan || !validId(profileId))) return next(revoked());
-    if (!preset && !plan) return next(new ApiError(400, "unknown_provider", "Choose a supported provider."));
+    if (steroids && !steroids.state().enabled)
+      return next(new ApiError(401, "not_connected", `Connect ${COS_NAME} first, then retry. Your prompt is saved.`));
+    if (!preset && !plan && !steroids) return next(new ApiError(400, "unknown_provider", "Choose a supported provider."));
     const connection = preset && connections.get(preset.id);
     if (preset && !connection) {
       return next(new ApiError(401, "not_connected", `Connect ${preset.name} first, then retry. Your prompt is saved.`));
@@ -363,7 +414,9 @@ export function createApp({
     // Capture the exact key or plan account for this answer.
     const provider: Pick<ProviderAdapter, "generate" | "upload"> = plan
       ? { generate: (model, messages, signal, options) => plan.generate(profileId, model, messages, signal, options?.reasoning) }
-      : connection!.adapter;
+      : steroids
+        ? { generate: (model, messages, signal, options) => steroids.generate({ model, reasoning: options?.reasoning, messages, parent: validCoSLink(cosLink) ? cosLink : undefined, inputId, signal }) }
+        : connection!.adapter;
     if (active.has(canvasId)) {
       next(
         new ApiError(
@@ -382,7 +435,9 @@ export function createApp({
     };
     res.once("close", disconnected);
     try {
-      const info = plan ? await plan.model(profileId, model, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])) : modelInfo(preset!, model);
+      const info = plan ? await plan.model(profileId, model, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]))
+        : steroids ? { label: `${model} through ${COS_NAME}`, providerName: COS_NAME, vision: false }
+        : modelInfo(preset!, model);
       if (!info.vision && messages.some((m: ChatMessage) => m.images || m.attachmentIds))
         throw new ApiError(400, "image_unsupported", `${info.label} can’t read images. Choose a model that sees images.`);
       const sizes: number[] = [];
@@ -412,7 +467,7 @@ export function createApp({
         }
         resolved.push({ role, content, ...(inline.length ? { images: inline } : {}), ...(fileIds.length ? { fileIds } : {}) });
       }
-      timer = setTimeout(() => controller.abort(), timeoutMs);
+      timer = setTimeout(() => controller.abort(), steroids ? cosWaitMs + 30_000 : timeoutMs);
       const result = await provider.generate(model, resolved, controller.signal, { reasoning });
       if (controller.signal.aborted) throw new Error("aborted");
       res.json(result);

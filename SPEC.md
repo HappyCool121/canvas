@@ -57,6 +57,7 @@ Visible connectors show each message’s parent: continuations connect bottom to
 
 - One local server, listening on `127.0.0.1` only, serves the interface and API; provider requests pass through it. API requests for other hostnames or from other origins are refused.
 - **Provider keys (session):** the user connects any number of providers in the app's provider dialog. The server checks each key without inference (DeepSeek's balance, OpenRouter's key endpoint, Vercel's credits, or the model list) and keeps it in process memory until **Disconnect** or a restart. A DeepSeek key that works but has no balance is refused with a distinct message. Each provider's standard variable in `.env` (for example `OPENAI_API_KEY`) connects it at startup. Keys are never returned by the API, stored in the browser, written to disk or logged. Base URLs must be https, except for loopback and private-network servers; entered base URLs are saved, and keyless local servers reconnect at startup. Without a connected provider, prompts can be drafted but not sent; a chat request for a disconnected provider fails with `not_connected` and the answer stays retryable. Disconnect stops that provider's answers in progress.
+- **Chat On Steroids (v0.5):** an opt-in route through the Chat On Steroids desktop app's local control API, described below. It and the ChatGPT plan are the two routes that are not OpenAI-compatible.
 - **Requests:** non-streaming Chat Completions with a 4,096-token output cap (16,384 for reasoning models, or when a thinking level is chosen) and a 300-second timeout. DeepSeek receives images through its Files API with thinking disabled; other providers receive them inline. Usage records an estimated cost from catalog list prices, or the provider's reported charge.
 
 **Storage**
@@ -88,6 +89,17 @@ Visible connectors show each message’s parent: continuations connect bottom to
 - The context meter and the top-bar path follow the selected bubble.
 - Branching off with a summary sends only the summary and the branch, and a new chat starts from the summary alone; a failed summary can be retried or left out, with the same result as leaving it out up front.
 
+
+## Chat On Steroids bridge (v0.5)
+
+Chat On Steroids (CoS) drives ChatGPT chats in the browser and offers an opt-in local control API: a loopback listener with a per-launch Bearer token in its app-data folder. Canvas uses it as a chat endpoint, with no tools of its own.
+
+- **Opt-in:** Canvas reads CoS's endpoint and token only after **Connect Chat On Steroids** in the provider dialog; the choice is remembered and reconnects at startup until **Disconnect**. The token is read again on each connection and after a refusal, is never returned, logged or written, and requests carry no Origin. The card says why CoS can't be used yet: not running with its control API, unreachable, an unknown protocol, Allow actions off, or models not read yet.
+- **Models:** the account's models as CoS last read them, with the thinking levels Canvas also knows (CoS's `pro` and `ultra` are left out). CoS takes a model and a level together, so a model's default is Medium, or its first level. Answers are text only: images in the branch become notes, and attaching is off.
+- **Branches to chats:** a CoS chat is linear. A completed CoS answer saves its chat, its message and a digest of the turns that chat has seen. A prompt below it continues that chat with only the new prompt when the context Canvas would send has that digest and the answer is still the chat's latest, with nothing after it and nothing running. Otherwise (a side branch, an edited prompt, a branch cut loose, a summary, or a chat that moved on) a new chat opens; its first message is the prompt alone, or the branch folded into one message, at most 64,000 characters.
+- **Once only:** each attempt gets an outbox id saved on the pending answer before the request. A retry after a reload, an interruption or a timeout reuses it and waits for that message; a retry after a definite failure (not sent, a failed or stopped turn, a ChatGPT error) uses a new one.
+- **Waiting:** Canvas follows the chat's events until the turn ends, for up to 30 minutes, and saves the final answer. A build that returns whole answers is read in full; otherwise an answer over 4,000 characters is saved cut, marked, and treated as truncated. Leaving the page does not stop ChatGPT; Disconnect cancels an unsent message and stops a running answer.
+- CoS adds its own instructions to each message and may use its tools under the permissions set in CoS. Answers record no usage and add no cost.
 
 ## Motion and corner resizing
 

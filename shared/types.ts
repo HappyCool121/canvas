@@ -60,6 +60,9 @@ export type Message = {
   // summarized, on `canvasId` when that is another canvas. A summary starts
   // its own branch, so the summarized messages are no longer sent below it.
   summary?: { of: string; canvasId?: string };
+  // An answer sent through Chat On Steroids: the attempt's outbox id, saved
+  // before the request, and once complete the CoS chat that holds it.
+  cos?: CoSLink;
   usage?: Usage;
   color?: BubbleColor;
   displayMode?: "preview" | "compact" | "expanded";
@@ -96,13 +99,26 @@ export type Completion = {
   model: string;
   finishReason: "stop" | "length";
   usage?: Usage;
+  cos?: CoSLink;
+};
+// Where a Chat On Steroids answer lives. `digest` fingerprints the messages the
+// chat has seen up to and including this answer, so a follow-up continues the
+// same chat only while Canvas would send exactly that context.
+export type CoSLink = { inputId?: string; sessionId?: string; messageId?: string; digest?: string };
+export type CoSStatus = "off" | "not_found" | "unreachable" | "protocol" | "actions_off" | "connected";
+export type CoSState = {
+  enabled: boolean;
+  status: CoSStatus;
+  // This Chat On Steroids build returns whole answers, not just their first 4,000 characters.
+  fullText?: boolean;
+  issue?: PlanIssue;
 };
 // Never includes a key.
 export type ProviderConnection = {
   id: string;
   // "env" for a key from .env, "session" for one entered in the app,
   // "saved" for a keyless local server remembered between restarts.
-  source: "env" | "session" | "saved" | "plan";
+  source: "env" | "session" | "saved" | "plan" | "cos";
   baseUrl: string;
 };
 export type PlanIssue = { code: string; message: string };
@@ -120,6 +136,7 @@ export type ChatGPTPlanState = {
 };
 export type ProvidersState = {
   chatGPTPlan?: ChatGPTPlanState;
+  cos?: CoSState;
   presets: Preset[];
   connected: ProviderConnection[];
   // Addresses entered earlier, to fill in the form again.

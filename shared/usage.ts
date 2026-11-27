@@ -1,4 +1,4 @@
-import { CHATGPT_PLAN } from "./models";
+import { CHATGPT_PLAN, COS } from "./models";
 import type { Canvas } from "./types";
 
 // Older DeepSeek answers predate stored costs: USD per million tokens at off-peak rates.
@@ -20,6 +20,8 @@ export function canvasUsage(canvas: Canvas) {
   for (const answer of canvas.messages) {
     if (answer.role !== "assistant" || answer.status !== "complete") continue;
     const { usage, model } = answer;
+    // ChatGPT answers through Chat On Steroids report no usage and bill no API.
+    if (answer.provider === COS) continue;
     if (answer.provider === CHATGPT_PLAN) {
       planAnswers = true;
       if (usage) planTokens += usage.promptTokens + usage.completionTokens;

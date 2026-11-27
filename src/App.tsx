@@ -16,7 +16,7 @@ import { ProviderDialog } from "./ProviderDialog";
 import { PlanRetryDialog } from "./PlanRetryDialog";
 import { api } from "./api";
 import { ancestorPath, contextTokens, visualParent } from "../shared/graph";
-import { CHATGPT_PLAN, CHATGPT_PLAN_NAME, REASONING_KEY, modelKey, parseModelKey, parseReasoning, unknownModel, type ModelInfo } from "../shared/models";
+import { CHATGPT_PLAN, CHATGPT_PLAN_NAME, COS, COS_NAME, REASONING_KEY, modelKey, parseModelKey, parseReasoning, unknownModel, type ModelInfo } from "../shared/models";
 import type { Canvas, Message, PlanIssue, ProvidersState } from "../shared/types";
 
 const SIDEBAR_KEY = "canvas.sidebar";
@@ -60,6 +60,7 @@ export default function App() {
   const [providers, setProviders] = useState<ProvidersState>({ presets: [], connected: [], savedBaseUrls: {} });
   const [listedModels, setModels] = useState<ModelInfo[]>([]);
   const [catalogIssue, setCatalogIssue] = useState<PlanIssue>();
+  const [cosIssue, setCoSIssue] = useState<PlanIssue>();
   const plan = providers.chatGPTPlan;
   const models = listedModels.filter(m => m.provider !== CHATGPT_PLAN || m.profileId === plan?.activeId);
   const workspace = useWorkspace(models);
@@ -74,7 +75,7 @@ export default function App() {
   const [modelChoice, setModelChoice] = useState(() => stored(MODEL_KEY));
   const connectedIds = new Set(providers.connected.map((c) => c.id));
   const choice = parseModelKey(modelChoice);
-  const providerName = (id: string) => id === CHATGPT_PLAN ? CHATGPT_PLAN_NAME : providers.presets.find(p => p.id === id)?.name ?? id;
+  const providerName = (id: string) => id === CHATGPT_PLAN ? CHATGPT_PLAN_NAME : id === COS ? COS_NAME : providers.presets.find(p => p.id === id)?.name ?? id;
   const modelConnected = (model: ModelInfo) => connectedIds.has(model.provider) &&
     (model.provider !== CHATGPT_PLAN || Boolean(model.profileId && model.profileId === plan?.activeId));
   // The chosen model, else the first model of a connected provider.
@@ -138,10 +139,11 @@ export default function App() {
   const modelRefresh = useRef(0);
   const refreshModels = useCallback(() => {
     const version = ++modelRefresh.current;
-    void api<{ models: ModelInfo[]; planIssue?: PlanIssue }>("/api/models").then(({ models, planIssue }) => {
+    void api<{ models: ModelInfo[]; planIssue?: PlanIssue; cosIssue?: PlanIssue }>("/api/models").then(({ models, planIssue, cosIssue }) => {
       if (version !== modelRefresh.current) return;
       setModels(models);
       setCatalogIssue(planIssue);
+      setCoSIssue(cosIssue);
       if (planIssue) void api<ProvidersState>("/api/providers").then(state => {
         if (version === modelRefresh.current) setProviders(state);
       }, () => {});
@@ -380,7 +382,7 @@ export default function App() {
                   notice={workspace.notice}
                   models={models}
                   model={model}
-                  providers={providers.connected.filter(c => c.id !== CHATGPT_PLAN).map(c => ({ id: c.id, name: providerName(c.id) }))}
+                  providers={providers.connected.filter(c => c.id !== CHATGPT_PLAN && c.id !== COS).map(c => ({ id: c.id, name: providerName(c.id) }))}
                   connected={modelConnected(model)}
                   onConnect={() => openProviders()}
                   branchImages={branchImageCount(canvas)}
@@ -486,6 +488,7 @@ export default function App() {
             state={providers}
             onChange={updateProviders}
             catalogIssue={catalogIssue}
+            cosIssue={cosIssue}
             onRefreshModels={refreshModels}
             recovery={planRecovery}
             onClose={() => {

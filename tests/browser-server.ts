@@ -5,7 +5,9 @@ import path from "node:path";
 import express from "express";
 import { createApp } from "../server/app";
 import { createChatGPTPlan } from "../server/chatgpt-plan";
+import { createCoSBridge } from "../server/cos";
 import { completed, events, planFixture } from "./plan-fixture";
+import { fakeCoS, type FakeCoS } from "./cos-fixture";
 import type { EnvConnection } from "../server/config";
 import catalog from "../shared/catalog.json" with { type: "json" };
 import { SUMMARY_PROMPT } from "../shared/graph";
@@ -132,7 +134,9 @@ const app = express();
 let run = 0;
 // Fixtures start connected to DeepSeek, as with DEEPSEEK_API_KEY in .env,
 // unless reset with ?key=none.
-const freshApp = (connected = true, withPlan = false) => {
+// ?cos=1 adds a stand-in Chat On Steroids, not yet connected in the app.
+let cos: FakeCoS | undefined;
+const freshApp = (connected = true, withPlan = false, steroids?: FakeCoS) => {
   run++;
   let retried = false;
   const chatGPTPlan = withPlan ? createChatGPTPlan({
@@ -153,20 +157,34 @@ const freshApp = (connected = true, withPlan = false) => {
   }) : undefined;
   return createApp({
     fetcher, chatGPTPlan,
+    ...(steroids ? { cos: createCoSBridge({ directories: [steroids.directory], pollMs: 50, streamMs: 5_000 }) } : {}),
     connections: connected ? [{ id: "deepseek", key: "sk-synthetic-browser-test", baseUrl: "https://api.deepseek.com" } satisfies EnvConnection] : [],
     dataDir: path.join(process.env.CANVAS_DATA_DIR!, `run-${run}`),
   });
 };
 let testApp = freshApp();
 const fixtures = new Map([[String(run), testApp]]);
-app.post("/test/reset", (req, res) => {
+app.post("/test/reset", async (req, res) => {
+  await cos?.close();
+  cos = req.query.cos === "1" ? await fakeCoS() : undefined;
   // Closing contexts may still send saves. Keep each context on its own
   // repository even when a late request arrives after the next fixture opens.
-  testApp = freshApp(req.query.key !== "none", req.query.plan === "1");
+  testApp = freshApp(req.query.key !== "none", req.query.plan === "1", cos);
   fixtures.set(String(run), testApp);
   res.json({ ok: true, run });
 });
 app.get("/test/last-chat", (_req, res) => res.json(lastChat ?? null));
+// What the stand-in Chat On Steroids was asked to send, and control over its answers.
+app.get("/test/cos/posts", (_req, res) =>
+  res.json(cos?.requests.filter(r => r.method === "POST" && r.path === "/v1/inputs").map(r => r.body) ?? []));
+app.post("/test/cos/hold", (_req, res) => { if (cos) cos.behavior.reply = () => null; res.json({ ok: true }); });
+app.post("/test/cos/release", (_req, res) => {
+  if (cos) {
+    for (const input of cos.inputs) cos.release(input.id);
+    cos.behavior.reply = (text) => `Answer to: ${text.split("\n").at(-1)}`;
+  }
+  res.json({ ok: true });
+});
 app.use((req, res, next) => (fixtures.get(req.get("X-Canvas-Test-Run") || "") || testApp)(req, res, next));
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 app.use(express.static(path.join(root, "dist")));

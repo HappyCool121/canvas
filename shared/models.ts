@@ -53,6 +53,15 @@ export const CHATGPT_PLAN = "chatgpt-plan";
 export const CHATGPT_PLAN_NAME = "ChatGPT plan";
 export const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
 
+// Chat On Steroids: ChatGPT chats driven by the CoS desktop app, through its local control API.
+export const COS = "cos";
+export const COS_NAME = "Chat On Steroids";
+export const COS_URL = "https://github.com/totec448-spec/chat-on-steroids#responsible-use-and-provider-rules";
+// Failures that used up an attempt's outbox id; a retry sends with a new one.
+// Any other retry reuses the id, so an answer that may still arrive is waited
+// for instead of sent twice.
+export const COS_FRESH_ID = new Set(["cos_not_sent", "cos_turn_failed", "cos_chat_error", "cos_conflict"]);
+
 // Answers from before providers could be chosen were written by DeepSeek.
 export const LEGACY_PROVIDER = "deepseek";
 export const LEGACY_MODEL = "deepseek-flash";
@@ -78,5 +87,5 @@ export function parseModelKey(key: string | null | undefined) {
 
 // Describes a model the catalog doesn't know, such as an Azure deployment or a local model.
 export function unknownModel(provider: string, providerName: string, id: string): ModelInfo {
-  return { provider, providerName, id, label: id, description: providerName, vision: provider !== CHATGPT_PLAN };
+  return { provider, providerName, id, label: id, description: providerName, vision: provider !== CHATGPT_PLAN && provider !== COS };
 }
