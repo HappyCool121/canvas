@@ -14,8 +14,20 @@ import {
   detachBranch,
   leaveOutSummary as withoutSummary,
   summarizeBranch,
+  type HistoryMessage,
   type PlacementRect,
 } from "../shared/graph";
+import {
+  attachmentNames,
+  parseTranscriber,
+  setTranscript,
+  TRANSCRIBER_KEY,
+  transcribes,
+  untranscribed,
+  withSavedTranscripts,
+  withTranscripts,
+  type Transcriber,
+} from "../shared/transcripts";
 import { CHATGPT_PLAN, COS, COS_FRESH_ID, LEGACY_MODEL, LEGACY_PROVIDER, type ModelInfo } from "../shared/models";
 import type {
   Canvas,
@@ -24,6 +36,7 @@ import type {
   Completion,
   ImageRef,
   TextFileRef,
+  Transcript,
 } from "../shared/types";
 import { createRepository, type Repository } from "./storage";
 import { api } from "./api";
@@ -56,6 +69,8 @@ export function useWorkspace(models: ModelInfo[]) {
   const [preparingId, setPreparingId] = useState<string>();
   const [pageSelection, setPageSelection] = useState<PageSelection>();
   const [chatRequest, setChatRequest] = useState<{ canvasId: string; sequence: number }>();
+  // Attachments being read for a pending answer, before it is requested.
+  const [reading, setReading] = useState<{ canvasId: string; answerId: string; done: number; total: number }>();
   const preparation = useRef<{ canvasId: string; controller: AbortController } | undefined>(undefined);
   const data = useRef<Canvas[]>([]);
   const repository = useRef<Repository | null>(null);
@@ -194,6 +209,67 @@ export function useWorkspace(models: ModelInfo[]) {
     }
   }
 
+  // Reads the branch's images that have no transcript yet, a few at a time,
+  // saving each on the canvas that holds it, so a retry reads only the rest.
+  async function readAttachments(
+    holderId: string,
+    canvasId: string,
+    answerId: string,
+    history: HistoryMessage[],
+    transcriber: Transcriber,
+    signal: AbortSignal,
+  ): Promise<HistoryMessage[]> {
+    const pending = untranscribed(history);
+    if (!pending.length) return history;
+    const names = new Map<string, string>();
+    for (const { images = [] } of history)
+      attachmentNames(images).forEach((name, index) => { if (!names.has(images[index].id)) names.set(images[index].id, name); });
+    const label = modelList.current.find((m) => m.provider === transcriber.provider && m.id === transcriber.id)?.label ?? transcriber.id;
+    const saved = new Map<string, Transcript>();
+    const queue = [...pending];
+    let failure: Error | undefined;
+    let done = 0;
+    setReading({ canvasId, answerId, done, total: pending.length });
+    const worker = async () => {
+      while (queue.length && !failure && !signal.aborted) {
+        const image = queue.shift()!;
+        try {
+          const result = await api<{ text: string; label?: string; truncated?: boolean }>("/api/transcribe", {
+            method: "POST",
+            signal,
+            body: JSON.stringify({ attachmentId: image.id, provider: transcriber.provider, model: transcriber.id }),
+          });
+          const transcript: Transcript = {
+            text: result.text,
+            provider: transcriber.provider,
+            model: transcriber.id,
+            label: result.label || label,
+            ...(result.truncated ? { truncated: true } : {}),
+          };
+          saved.set(image.id, transcript);
+          if (!unloading.current) await update(holderId, (c) => setTranscript(c, image.id, transcript));
+          done++;
+          setReading((previous) => (previous?.answerId === answerId ? { ...previous, done } : previous));
+        } catch (error) {
+          const code = (error as { code?: string }).code;
+          failure ??= Object.assign(
+            new Error(code === "transcriber_unavailable" || signal.aborted
+              ? (error as Error).message
+              : `${label} couldn’t read ${names.get(image.id) ?? "an attachment"}: ${(error as Error).message}`),
+            { code: code === "transcriber_unavailable" ? code : "transcription_failed" },
+          );
+        }
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(4, pending.length) }, worker));
+    } finally {
+      setReading((previous) => (previous?.answerId === answerId ? undefined : previous));
+    }
+    if (failure) throw failure;
+    return withSavedTranscripts(history, saved);
+  }
+
   async function run(canvasId: string, answerId: string) {
     // The stored pending record is recovered by the next page. An unloading page
     // must neither start inference after its save nor overwrite that recovery.
@@ -216,21 +292,25 @@ export function useWorkspace(models: ModelInfo[]) {
       const sourceId = answer?.summary?.canvasId;
       const source = sourceId ? data.current.find((c) => c.id === sourceId) : canvas;
       if (!source) throw new Error("The canvas this summary came from was deleted. Choose Leave it out.");
-      const history = requestHistory(canvas, answerId, source);
+      let history = requestHistory(canvas, answerId, source);
+      // Chat On Steroids and models that can't see images get each image as
+      // the transcript a model that sees images wrote, read once and saved.
+      const transcriber = parseTranscriber(preferencesRef.current[TRANSCRIBER_KEY]);
+      const transcribing = transcribes(provider, vision, transcriber);
+      if (transcribing) history = await readAttachments(source.id, canvasId, answerId, history, transcriber!, controller.signal);
+      if (controller.signal.aborted || unloading.current) return;
       // Files travel as text inside their prompt, so every model can read them.
       const readFile = async (file: TextFileRef) => {
         const blob = await repository.current!.getImage(file.id, controller.signal);
         if (!blob) throw new Error(`${file.name} is missing from local storage. Attach it again in a new prompt.`);
         return { name: file.name, text: await blob.text() };
       };
-      const messages: ChatMessage[] = await Promise.all(
-        (vision ? history : withoutImages(history)).map(
-          async ({ images, files, ...m }) => ({
-            ...m,
-            ...(files?.length ? { content: withFiles(m.content, await Promise.all(files.map(readFile))) } : {}),
-            ...(images ? { attachmentIds: images.map(image => image.id) } : {}),
-          }),
-        ),
+      const inlined: HistoryMessage[] = await Promise.all(
+        history.map(async ({ files, ...m }) =>
+          files?.length ? { ...m, content: withFiles(m.content, await Promise.all(files.map(readFile))) } : m),
+      );
+      const messages: ChatMessage[] = (transcribing ? withTranscripts(inlined) : vision ? inlined : withoutImages(inlined)).map(
+        ({ images, ...m }) => ({ ...m, ...(images ? { attachmentIds: images.map(image => image.id) } : {}) }),
       );
       if (controller.signal.aborted || unloading.current) return;
       // A Chat On Steroids attempt is named before it is sent, so a retry after
@@ -313,7 +393,7 @@ export function useWorkspace(models: ModelInfo[]) {
     setNotice("");
     try {
       const current = data.current.find((c) => c.id === canvasId)!;
-      if (current.draftImages?.length && !model.vision)
+      if (current.draftImages?.length && !model.vision && !transcribes(model.provider, model.vision, parseTranscriber(preferencesRef.current[TRANSCRIBER_KEY])))
         throw new Error(`${model.label} can’t see images or document pages. Choose a model that can.`);
       const turn = addTurn(current, text, parentId, {
         images: current.draftImages,
@@ -513,7 +593,9 @@ export function useWorkspace(models: ModelInfo[]) {
     files = files.filter((file) => !texts.includes(file));
     if (!files.length) return;
     if (!vision) {
-      setNotice("Choose a model that sees images to attach images or document pages.");
+      setNotice(parseTranscriber(preferencesRef.current[TRANSCRIBER_KEY])
+        ? "Connect the model that reads attachments (DeepSeek by default) in the provider settings, or choose a model that sees images, to attach images or document pages."
+        : "Choose a model that sees images to attach images or document pages.");
       return;
     }
     const documents = files.filter(isDocument);
@@ -853,6 +935,7 @@ export function useWorkspace(models: ModelInfo[]) {
     pageSelection: activeId === preparingId ? pageSelection : undefined,
     cancelPreparation,
     chatRequest,
+    reading,
     exportCanvas,
     removeDraftImage,
     removeDraftFile,

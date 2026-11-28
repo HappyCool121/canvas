@@ -12,6 +12,8 @@ import { planIssue, type ChatGPTPlan } from "./chatgpt-plan";
 import { cosDisconnected, cosIssue, type CoSBridge } from "./cos";
 import { RESOURCE, revoked } from "./chatgpt-plan/protocol";
 import { PRESETS, presetById, unfinishedBaseUrl, type Preset } from "../shared/providers";
+import { TRANSCRIBER_KEY, validTranscriberPreference } from "../shared/transcripts";
+import { createTranscriber } from "./transcribe";
 
 const MAX_IMAGES_PER_MESSAGE = MAX_IMAGES;
 const MAX_IMAGE_URL_LENGTH = Math.ceil(32 * 1024 * 1024 / 3) * 4 + 64;
@@ -64,6 +66,7 @@ const PREFERENCES: Record<string, (value: unknown) => boolean> = {
   [FOLDERS_KEY]: validFoldersPreference,
   [COLORS_KEY]: validColorsPreference,
   [REASONING_KEY]: validReasoningPreference,
+  [TRANSCRIBER_KEY]: validTranscriberPreference,
 };
 
 type Connection = {
@@ -121,6 +124,7 @@ export function createApp({
     const preset = presetById(c.id);
     if (preset) connect(preset, { key: c.key, baseUrl: c.baseUrl }, "env");
   }
+  const transcriber = createTranscriber({ workspace, adapter: (id) => connections.get(id)?.adapter, timeoutMs });
   let saved: Saved = {};
   const restored = workspace.preferences().then((values) => {
     try { saved = JSON.parse(values[SAVED_KEY] || "{}"); } catch { saved = {}; }
@@ -192,7 +196,7 @@ export function createApp({
   app.get("/api/health", (_req, res) => res.json({ ok: true }));
   // Requests up to 48 MiB; images make up most of it.
   app.use("/api", (req, res, next) => req.path.startsWith("/workspace/attachments/") ? next() : express.json({ limit: MAX_REQUEST_BYTES })(req, res, next));
-  app.use(["/api/providers", "/api/models", "/api/chat"], (_req, _res, next) => void restored.then(() => next()));
+  app.use(["/api/providers", "/api/models", "/api/chat", "/api/transcribe"], (_req, _res, next) => void restored.then(() => next()));
 
   // Chat On Steroids can start or stop at any time, so its status is read again.
   const cosRefresh = () => cos?.refresh(AbortSignal.timeout(3_000)).catch(() => {});
@@ -314,6 +318,7 @@ export function createApp({
     connections.delete(preset.id);
     for (const controller of checks.get(preset.id) ?? []) controller.abort();
     for (const { controller, provider } of active.values()) if (provider === preset.id) controller.abort();
+    transcriber.stop(preset.id);
     // A disconnected local server no longer reconnects at startup; its address stays for next time.
     if (saved[preset.id]?.keyless) await remember(preset.id, { baseUrl: saved[preset.id].baseUrl });
     res.json(state());
@@ -363,6 +368,22 @@ export function createApp({
   app.delete("/api/workspace/attachments/:id", (req, res, next) => {
     if (!validId(req.params.id)) return next(new ApiError(400, "invalid_attachment", "Invalid attachment identifier."));
     storage(() => workspace.deleteAttachment(req.params.id as string), res, next);
+  });
+
+  // Reads one attached image or page as text, for routes that get text in its place.
+  app.post("/api/transcribe", async (req, res, next) => {
+    const controller = new AbortController();
+    const disconnected = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    res.once("close", disconnected);
+    try {
+      res.json(await transcriber.transcribe(req.body, controller.signal));
+    } catch (error) {
+      next(controller.signal.aborted ? new ApiError(504, "timeout", "Reading this attachment was interrupted. Your prompt is saved; you can retry.") : error);
+    } finally {
+      res.off("close", disconnected);
+    }
   });
 
   app.post("/api/chat", async (req, res, next) => {

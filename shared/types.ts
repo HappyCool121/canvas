@@ -13,7 +13,12 @@ export type ImageRef = {
   height: number;
   pdf?: DocumentPageRef;
   docx?: DocumentPageRef;
+  // What a model that sees images read in this image or page, for models and
+  // routes that get text in its place.
+  transcript?: Transcript;
 };
+// `label` names the model that read it; `truncated` when it hit the output cap.
+export type Transcript = { text: string; provider: string; model: string; label?: string; truncated?: boolean };
 // A code or text file attached to a prompt. Its bytes live with the other
 // attachments; the text is sent inline, so no tools are involved.
 export type TextFileRef = {

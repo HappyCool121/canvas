@@ -6,6 +6,8 @@ import type { Preset } from "../shared/providers";
 import { CHATGPT_USAGE_URL } from "../shared/models";
 import { ChatGPTPlanSettings, PLAN_PATH } from "./ChatGPTPlanSettings";
 import { CoSSettings } from "./CoSSettings";
+import { TranscriberSettings } from "./TranscriberSettings";
+import type { ModelInfo } from "../shared/models";
 
 const SOURCE = { env: "from .env", session: "this session", saved: "local, remembered" };
 const placeholder = (url: string) => /\{[^}]*\}/.test(url);
@@ -18,6 +20,7 @@ export function ProviderDialog({
   catalogIssue,
   cosIssue,
   recovery,
+  transcriber,
 }: {
   state: ProvidersState;
   onChange: (s: ProvidersState) => void;
@@ -26,6 +29,8 @@ export function ProviderDialog({
   catalogIssue?: PlanIssue;
   cosIssue?: PlanIssue;
   recovery?: { profileId?: string; reconsent?: boolean };
+  // The model that reads attachments as text, and the models it may be.
+  transcriber?: { value: string | undefined; models: ModelInfo[]; onChoose: (value: string) => void };
 }) {
   const keyConnections = state.connected.flatMap(c => c.source === "plan" || c.source === "cos" ? [] : [{ ...c, source: c.source }]);
   const connected = new Set(keyConnections.map(c => c.id));
@@ -109,6 +114,8 @@ export function ProviderDialog({
         {state.chatGPTPlan && <ChatGPTPlanSettings key={recovery?.profileId} plan={state.chatGPTPlan} catalogIssue={catalogIssue}
           recovery={recovery} onChange={onChange} onRefreshModels={onRefreshModels} />}
         {state.cos && <CoSSettings cos={state.cos} catalogIssue={cosIssue} onChange={onChange} onRefreshModels={onRefreshModels} />}
+        {transcriber && <TranscriberSettings {...transcriber} connected={new Set(state.connected.map((c) => c.id))}
+          providerName={(id) => state.presets.find((p) => p.id === id)?.name ?? id} />}
         {keyConnections.length > 0 && (
           <ul className="connected-providers" aria-label="Connected providers">
             {keyConnections.map((c) => (

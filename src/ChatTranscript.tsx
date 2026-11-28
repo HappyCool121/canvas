@@ -8,6 +8,7 @@ import { Markdown } from "./Markdown";
 import { FileChips } from "./Files";
 import { Thumbnail } from "./images";
 import { WebsiteFrame } from "./WebsiteFrame";
+import { PendingDots, Transcripts } from "./reading";
 
 // The selected branch as a chat: the path from its root to the selected
 // bubble, plus the newest answer to a selected prompt while it is written.
@@ -51,9 +52,10 @@ function Turn({ message, current, canEdit, generating, onSelect, onEdit, onRetry
         {message.images?.length ? (
           <div className="chat-images">{message.images.slice(0, 8).map((image) => <Thumbnail key={image.id} image={image} />)}</div>
         ) : null}
+        {message.images?.length ? <Transcripts images={message.images} /> : null}
         {message.files?.length ? <FileChips files={message.files} /> : null}
         {message.status === "pending" ? (
-          <div className="typing" role="status" aria-label={message.summary ? "Writing a summary" : "Writing an answer"}><span /><span /><span /></div>
+          <PendingDots message={message} />
         ) : message.status === "error" || message.status === "interrupted" ? (
           <div className="chat-error" role="alert">
             <strong>{message.status === "interrupted" ? "Request interrupted" : "A small interruption"}</strong>

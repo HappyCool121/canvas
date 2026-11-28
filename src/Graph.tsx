@@ -25,6 +25,7 @@ import { CHATGPT_PLAN, CHATGPT_USAGE_URL, effortLabel } from "../shared/models";
 import type { BubblePreset, Canvas, Message } from "../shared/types";
 import { ancestorPath, automaticOffset, CARD_WIDTH, contextTokens, linkKind, rootIds, summaryCuts, visualParent } from "../shared/graph";
 import { formatTokens } from "./ContextMeter";
+import { PendingDots } from "./reading";
 import { validHex } from "../shared/ids";
 import { ColorPicker, isDark } from "./ColorPicker";
 import { MenuItem, Popover, useMenu } from "./Menu";
@@ -282,11 +283,7 @@ const MessageNode = memo(function MessageNode({ data, selected }: NodeProps<Mess
       {m.files?.length ? <FileChips files={m.files} limit={3} /> : null}
       {website && <WebsiteThumbnail page={website} />}
       {m.status === "pending" ? (
-        <div className="typing" role="status" aria-label={m.summary ? "Writing a summary" : "Writing an answer"}>
-          <span />
-          <span />
-          <span />
-        </div>
+        <PendingDots message={m} />
       ) : m.status === "error" || m.status === "interrupted" ? (
         <div className="bubble-error">
           <strong>

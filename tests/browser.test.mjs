@@ -670,7 +670,7 @@ test(
 );
 
 test(
-  "model choice, Pro without images, timestamps, notices above the input and no sidebar tip",
+  "model choice, Pro reading images as text or without them, timestamps, notices above the input and no sidebar tip",
   { timeout: 90_000 },
   async () => {
     const { context, page, errors } = await open();
@@ -722,18 +722,16 @@ test(
         /\d:\d\d/,
       );
 
-      // Switch to V4 Pro: only text files attach, a note about branch images, text only.
+      // Switch to V4 Pro: it can't see images, so DeepSeek Flash reads the
+      // branch's image as text, once, and Pro gets the transcript.
+      const reads = async () => (await (await fetch(origin + "/test/transcribe")).json()).calls;
+      const readsBefore = await reads();
       await page.getByRole("button", { name: "Model: DeepSeek Flash" }).click();
       await page.getByRole("menuitemradio", { name: /DeepSeek V4 Pro/ }).click();
-      assert.match(
-        await page.getByRole("button", { name: "Attach files" }).getAttribute("title"),
-        /can’t see images/,
-      );
-      await page
-        .getByText("DeepSeek V4 Pro can’t see the image in this branch")
-        .waitFor();
+      await page.getByText("DeepSeek Flash reads images and pages as text for DeepSeek V4 Pro").waitFor();
       await composer.fill("Continue with Pro");
       await page.getByRole("button", { name: "Send prompt" }).click();
+      await page.getByRole("status", { name: "Reading attachments… 0/1" }).waitFor();
       await page.waitForFunction(
         () =>
           document.querySelectorAll(
@@ -742,9 +740,39 @@ test(
       );
       const pro = requests.at(-1);
       assert.equal(pro.model, "deepseek-v4-pro");
-      assert.ok(pro.messages.every((m) => !m.images));
-      assert.match(pro.messages[0].content, /Image not shown/);
+      assert.ok(pro.messages.every((m) => !m.images && !m.attachmentIds));
+      assert.match(pro.messages[0].content, /^Attachment: image 1 \(transcribed by DeepSeek Flash\)\n<transcript>\n# Read page \d+\n\nA small synthetic screenshot\.\n<\/transcript>\n\nWhat is this\?$/);
+      assert.equal(await reads(), readsBefore + 1);
       await panel.getByText("Answered by deepseek-v4-pro.").waitFor();
+      const [read] = await savedCanvas(page);
+      assert.equal(read.messages[0].images[0].transcript.label, "DeepSeek Flash");
+
+      // With Reading attachments off, only text files attach and Pro gets a note
+      // in place of each image, as before.
+      await page.getByRole("button", { name: "DeepSeek connected" }).click();
+      const providerDialog = page.getByRole("dialog", { name: "Connect a provider." });
+      const reading = providerDialog.getByRole("region", { name: "Reading attachments" });
+      await reading.getByRole("combobox", { name: "Read with" }).selectOption("off");
+      await reading.getByText(/^Off: Chat On Steroids uploads images itself/).waitFor();
+      await providerDialog.getByRole("button", { name: "Close provider settings" }).click();
+      assert.match(
+        await page.getByRole("button", { name: "Attach files" }).getAttribute("title"),
+        /can’t see images/,
+      );
+      await page
+        .getByText("DeepSeek V4 Pro can’t see the image in this branch")
+        .waitFor();
+      await composer.fill("Continue without reading");
+      await page.getByRole("button", { name: "Send prompt" }).click();
+      await page.waitForFunction(
+        () =>
+          document.querySelectorAll(
+            '[data-role="assistant"][data-status="complete"]',
+          ).length === 3,
+      );
+      assert.ok(requests.at(-1).messages.every((m) => !m.images && !m.attachmentIds));
+      assert.match(requests.at(-1).messages[0].content, /Image not shown/);
+      assert.equal(await reads(), readsBefore + 1);
 
       // Draft images can't be sent with Pro.
       await page.getByRole("button", { name: "Model: DeepSeek V4 Pro" }).click();
@@ -936,9 +964,10 @@ for (const engine of ["Chromium", "WebKit"]) {
         await page.getByRole("button", { name: `Model: ${from}` }).click();
         await page.getByRole("menuitemradio", { name: new RegExp(to) }).click();
       }
+      // A model that can't see pages gets them read as text by DeepSeek Flash.
       await chooseModel("DeepSeek Flash", "DeepSeek V4 Pro");
-      await page.getByText("DeepSeek V4 Pro can’t see PDF pages. Choose a model that can.").waitFor();
-      assert.equal(await submit.isDisabled(), true);
+      await page.getByText("DeepSeek Flash reads images and pages as text for DeepSeek V4 Pro").waitFor();
+      assert.equal(await submit.isDisabled(), false);
       await chooseModel("DeepSeek V4 Pro", "DeepSeek Flash");
       const request = page.waitForRequest((r) => r.url().endsWith("/api/chat"));
       await submit.click();
@@ -2410,7 +2439,7 @@ test("Chat On Steroids answers through its chats: follow-ups continue a chat, br
   }
 });
 
-test("Chat On Steroids takes attached images and uploads them with the prompt", { timeout: 60_000 }, async () => {
+test("without DeepSeek, Chat On Steroids asks for it to read images; with Reading attachments off, CoS uploads them itself", { timeout: 60_000 }, async () => {
   const { context, page, errors } = await newPage(browser, "/test/reset?key=none&cos=1");
   try {
     await page.goto(origin);
@@ -2420,11 +2449,22 @@ test("Chat On Steroids takes attached images and uploads them with the prompt", 
     await card.getByRole("button", { name: "Connect Chat On Steroids" }).click();
     await card.getByText("Connected", { exact: true }).waitFor();
     assert.equal(await card.getByText("sends text only").count(), 0);
+    const reading = dialog.getByRole("region", { name: "Reading attachments" });
+    await reading.getByText("Connect DeepSeek below to read attachments for Chat On Steroids and text-only models.").waitFor();
     await dialog.getByRole("button", { name: "Close provider settings" }).click();
     await page.getByRole("button", { name: "Model: GPT-6" }).waitFor();
 
     const bytes = await screenshotPng(page);
-    await page.locator('input[type="file"]').setInputFiles({ name: "Screenshot.png", mimeType: "image/png", buffer: bytes });
+    const file = { name: "Screenshot.png", mimeType: "image/png", buffer: bytes };
+    await page.locator('input[type="file"]').setInputFiles(file);
+    await page.getByText(/Connect the model that reads attachments \(DeepSeek by default\)/).waitFor();
+    assert.equal(await page.locator(".composer-image").count(), 0);
+    await page.getByRole("button", { name: "Dismiss message" }).click();
+
+    await page.getByRole("button", { name: "Chat On Steroids connected" }).click();
+    await reading.getByRole("combobox", { name: "Read with" }).selectOption("off");
+    await dialog.getByRole("button", { name: "Close provider settings" }).click();
+    await page.locator('input[type="file"]').setInputFiles(file);
     await page.locator(".composer-image img").waitFor();
     assert.equal(await page.getByText("can’t see images").count(), 0);
     await page.getByRole("textbox", { name: "Your prompt" }).fill("What is this?");
@@ -2437,6 +2477,70 @@ test("Chat On Steroids takes attached images and uploads them with the prompt", 
     assert.equal(staged.length, 1);
     assert.match(staged[0].name, /^image-1\.(png|jpg)$/);
     assert.ok(staged[0].size > 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("Chat On Steroids gets attached images as text DeepSeek Flash read once: shown under the prompt, and a retry reads only what failed", { timeout: 90_000 }, async () => {
+  const { context, page, errors } = await newPage(browser, "/test/reset?cos=1");
+  const reads = async () => (await (await fetch(origin + "/test/transcribe")).json()).calls;
+  try {
+    await page.goto(origin);
+    await page.getByRole("button", { name: "DeepSeek connected" }).click();
+    const dialog = page.getByRole("dialog", { name: "Connect a provider." });
+    const card = dialog.getByRole("region", { name: "Use ChatGPT through Chat On Steroids" });
+    await card.getByRole("button", { name: "Connect Chat On Steroids" }).click();
+    await card.getByText("Connected", { exact: true }).waitFor();
+    const reading = dialog.getByRole("region", { name: "Reading attachments" });
+    assert.equal(await reading.getByRole("combobox", { name: "Read with" }).inputValue(), "deepseek/deepseek-flash");
+    await dialog.getByRole("button", { name: "Close provider settings" }).click();
+    await page.getByRole("button", { name: "Model: DeepSeek Flash" }).click();
+    await page.getByRole("menuitemradio").filter({ has: page.getByText("GPT-6", { exact: true }) }).click();
+    await page.getByRole("button", { name: "Model: GPT-6" }).waitFor();
+
+    // Two different images; reading one fails, and nothing reaches ChatGPT.
+    const bytes = await screenshotPng(page);
+    await page.locator('input[type="file"]').setInputFiles([
+      { name: "Screenshot.png", mimeType: "image/png", buffer: bytes },
+      { name: "pixel.png", mimeType: "image/png", buffer: pixel },
+    ]);
+    await page.locator(".composer-image img").nth(1).waitFor();
+    await page.getByText("DeepSeek Flash reads images and pages as text for GPT-6").waitFor();
+    const before = await reads();
+    await fetch(origin + "/test/transcribe/fail?count=1", { method: "POST" });
+    await page.getByRole("textbox", { name: "Your prompt" }).fill("What are these?");
+    await page.getByRole("button", { name: "Send prompt" }).click();
+    await page.getByRole("status", { name: /^Reading attachments… [01]\/2$/ }).waitFor();
+    const failed = page.locator('[data-role="assistant"][data-status="error"]');
+    await failed.getByText(/^DeepSeek Flash couldn’t read image [12]: DeepSeek could not complete this request/).waitFor();
+    assert.equal(await reads(), before + 2);
+    assert.deepEqual(await (await fetch(origin + "/test/cos/posts")).json(), []);
+    let [saved] = await savedCanvas(page);
+    assert.equal(saved.messages[0].images.filter((image) => image.transcript).length, 1);
+
+    // Retry reads only the image that failed; CoS gets text and no uploads.
+    await deselect(page);
+    await page.getByRole("button", { name: "Fit to view" }).click();
+    await page.waitForTimeout(400);
+    await failed.getByRole("button", { name: "Retry answer" }).click();
+    await page.locator('[data-role="assistant"][data-status="complete"]').getByText("Answer to: What are these?").waitFor();
+    assert.equal(await reads(), before + 3);
+    const [post] = await (await fetch(origin + "/test/cos/posts")).json();
+    assert.equal(post.attachmentIds, undefined);
+    assert.equal(post.plain, true);
+    assert.match(post.text, /^Attachment: image 1 \(transcribed by DeepSeek Flash\)\n<transcript>\n# Read page \d+[\s\S]*Attachment: image 2 \(transcribed by DeepSeek Flash\)[\s\S]*<\/transcript>\n\nWhat are these\?$/);
+    assert.deepEqual(await (await fetch(origin + "/test/cos/staged")).json(), []);
+
+    // The transcripts show under the prompt, and stay after a reload.
+    await page.reload();
+    [saved] = await savedCanvas(page);
+    await selectMessage(page, saved.messages[0].id);
+    const panel = page.getByRole("complementary", { name: "Full message" });
+    await panel.getByText("Transcript · DeepSeek Flash").click();
+    await panel.getByRole("region", { name: "Transcript of image 2" }).getByText("A small synthetic screenshot.").waitFor();
+    await page.screenshot({ path: "output/playwright/cos-transcripts.png" });
     assert.deepEqual(errors, []);
   } finally {
     await context.close();

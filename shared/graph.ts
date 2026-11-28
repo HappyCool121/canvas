@@ -401,22 +401,26 @@ export function linkKind(canvas: Canvas, message: Message): LinkKind | null {
   return first?.id === message.id ? "down" : "side";
 }
 
+// `transcribed`: the route reads images as their transcripts, so a read image
+// counts as its text (plus its label) instead of an image.
 export function estimateTokens(message: {
   content: string;
-  images?: unknown[];
+  images?: { transcript?: { text: string } }[];
   files?: { bytes: number }[];
-}) {
+}, transcribed = false) {
+  const image = (item: { transcript?: { text: string } }) =>
+    transcribed && item.transcript ? Math.ceil(item.transcript.text.length / 4) + 24 : IMAGE_TOKENS;
   return (
     Math.ceil(message.content.length / 4) +
     Math.ceil((message.files ?? []).reduce((sum, file) => sum + file.bytes, 0) / 4) +
-    (message.images?.length ?? 0) * IMAGE_TOKENS +
+    (message.images ?? []).reduce((sum, item) => sum + image(item), 0) +
     4
   );
 }
 
 // Tokens on the path to a message: exact from the latest reported usage,
 // estimated for anything after it.
-export function contextTokens(canvas: Canvas, messageId: string | null) {
+export function contextTokens(canvas: Canvas, messageId: string | null, transcribed = false) {
   let path: Message[];
   try {
     path = ancestorPath(canvas, messageId, true);
@@ -430,7 +434,7 @@ export function contextTokens(canvas: Canvas, messageId: string | null) {
   for (let i = path.length - 1; i >= 0; i--) {
     const usage = path[i].createdAt > since ? path[i].usage : undefined;
     if (usage) return total + usage.promptTokens + usage.completionTokens;
-    total += estimateTokens(path[i]);
+    total += estimateTokens(path[i], transcribed);
   }
   return total;
 }

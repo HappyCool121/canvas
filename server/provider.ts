@@ -25,7 +25,8 @@ export type ProviderAdapter = {
   generate(model: string, messages: ChatMessage[], signal: AbortSignal, options?: GenerateOptions): Promise<Completion>;
 };
 // A thinking level from REASONING_LEVELS; absent means the provider's default.
-export type GenerateOptions = { reasoning?: string };
+// `system` replaces Canvas's system prompt, for helper requests such as reading an image.
+export type GenerateOptions = { reasoning?: string; system?: string };
 export type ConnectionSettings = { key?: string; baseUrl: string };
 
 async function upstreamError(response: Response, name: string, reasoning = false): Promise<never> {
@@ -168,11 +169,11 @@ export function openAICompatible(preset: Preset, { key, baseUrl }: ConnectionSet
         return data.id;
       },
     } : {}),
-    async generate(model, messages, signal, { reasoning } = {}) {
+    async generate(model, messages, signal, { reasoning, system = SYSTEM_PROMPT } = {}) {
       const cap = outputCap(preset, model, reasoning);
       const payload = JSON.stringify({
         model,
-        messages: [{ role: "system", content: SYSTEM_PROMPT }, ...messages.map(toProviderMessage)],
+        messages: [{ role: "system", content: system }, ...messages.map(toProviderMessage)],
         stream: false,
         [preset.maxTokensField ?? "max_tokens"]: cap,
         ...preset.extraBody,

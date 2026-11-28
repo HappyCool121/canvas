@@ -5,6 +5,7 @@ import { WebsiteFrame } from "./WebsiteFrame";
 import type { Message } from "../shared/types";
 import { Markdown } from "./Markdown";
 import { groupAttachments, documentLabel, Thumbnail } from "./images";
+import { Transcripts } from "./reading";
 import { FileViews } from "./Files";
 
 // Opens or leaves chat mode, from the reading panel's top-left corner.
@@ -75,6 +76,7 @@ export function ReadingPanel({
             ))}
           </div>
         ) : null}
+        {message.images?.length ? <Transcripts images={message.images} /> : null}
         {message.files?.length ? <FileViews files={message.files} /> : null}
         {message.content && <Markdown content={message.content} />}
         {message.truncated && (

@@ -18,6 +18,8 @@ import { api } from "./api";
 import { ancestorPath, contextTokens, visualParent } from "../shared/graph";
 import { CHATGPT_PLAN, CHATGPT_PLAN_NAME, COS, COS_NAME, REASONING_KEY, modelKey, parseModelKey, parseReasoning, unknownModel, type ModelInfo } from "../shared/models";
 import type { Canvas, Message, PlanIssue, ProvidersState } from "../shared/types";
+import { DEFAULT_TRANSCRIBER, parseTranscriber, TRANSCRIBER_KEY, transcribes } from "../shared/transcripts";
+import { ReadingContext } from "./reading";
 
 const SIDEBAR_KEY = "canvas.sidebar";
 const MODEL_KEY = "canvas.model";
@@ -87,6 +89,16 @@ export default function App() {
   const levels = parseReasoning(workspace.preferences[REASONING_KEY]);
   const chosenLevel = levels[modelKey(model.provider, model.id)];
   const reasoning = chosenLevel && model.efforts?.includes(chosenLevel) ? chosenLevel : undefined;
+  // Chat On Steroids and models that can't see images get attachments as text,
+  // read by the transcriber (DeepSeek Flash unless another is chosen, or Off).
+  const transcriber = parseTranscriber(workspace.preferences[TRANSCRIBER_KEY]);
+  const reader = transcriber && transcribes(model.provider, model.vision, transcriber) ? {
+    label: listedModels.find((m) => m.provider === transcriber.provider && m.id === transcriber.id)?.label ??
+      (transcriber.provider === DEFAULT_TRANSCRIBER.provider && transcriber.id === DEFAULT_TRANSCRIBER.id ? "DeepSeek Flash" : transcriber.id),
+    providerName: providerName(transcriber.provider),
+    ready: connectedIds.has(transcriber.provider),
+  } : undefined;
+  const seesAttachments = reader ? reader.ready : model.vision;
   const [camera, setCamera] = useState<CameraRequest>();
   const [lastRead, setLastRead] = useState<{ canvasId: string; message: Message }>();
   const [providerOpen, setProviderOpen] = useState(false);
@@ -163,7 +175,7 @@ export default function App() {
 
   const empty = canvas?.messages.length === 0;
   const attach = (files: File[]) => {
-    if (canvas) void workspace.attachFiles(canvas.id, files, model.vision);
+    if (canvas) void workspace.attachFiles(canvas.id, files, seesAttachments);
   };
   useEffect(() => {
     if (!empty) return;
@@ -182,7 +194,7 @@ export default function App() {
       window.removeEventListener("dragover", allowDrop);
       window.removeEventListener("drop", drop);
     };
-  }, [empty, canvas?.id, model.vision]);
+  }, [empty, canvas?.id, seesAttachments]);
 
   const selected = canvas?.messages.find((m) => m.id === canvas.selectedId);
   if (canvas && selected && (lastRead?.canvasId !== canvas.id || lastRead.message !== selected))
@@ -236,6 +248,7 @@ export default function App() {
 
   return (
     <ImageLoaderContext.Provider value={workspace.loadImage}>
+    <ReadingContext.Provider value={workspace.reading}>
       <div className="app-shell">
         <Sidebar
           canvases={workspace.canvases}
@@ -365,7 +378,7 @@ export default function App() {
               <ContextMeter
                 tokens={
                   canvas.selectedId
-                    ? contextTokens(canvas, canvas.selectedId)
+                    ? contextTokens(canvas, canvas.selectedId, Boolean(reader))
                     : null
                 }
                 limit={model.contextWindow}
@@ -386,6 +399,7 @@ export default function App() {
                   connected={modelConnected(model)}
                   onConnect={() => openProviders()}
                   branchImages={branchImageCount(canvas)}
+                  reader={reader}
                   branchBytes={ancestorPath(canvas, canvas.editingId ? canvas.messages.find(m => m.id === canvas.editingId)?.parentId ?? null : canvas.draftParentId, true).flatMap(m => m.images ?? []).reduce((sum, image) => sum + (image.bytes ?? 0), 0)}
                   textarea={composer}
                   onDraft={(draft) =>
@@ -491,6 +505,11 @@ export default function App() {
             cosIssue={cosIssue}
             onRefreshModels={refreshModels}
             recovery={planRecovery}
+            transcriber={{
+              value: workspace.preferences[TRANSCRIBER_KEY],
+              models: listedModels,
+              onChoose: (value) => workspace.setPreference(TRANSCRIBER_KEY, value),
+            }}
             onClose={() => {
               setProviderOpen(false);
               composer.current?.focus({ preventScroll: true });
@@ -498,6 +517,7 @@ export default function App() {
           />
         )}
       </div>
+    </ReadingContext.Provider>
     </ImageLoaderContext.Provider>
   );
 }

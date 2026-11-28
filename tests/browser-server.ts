@@ -11,6 +11,7 @@ import { fakeCoS, type FakeCoS } from "./cos-fixture";
 import type { EnvConnection } from "../server/config";
 import catalog from "../shared/catalog.json" with { type: "json" };
 import { SUMMARY_PROMPT } from "../shared/graph";
+import { TRANSCRIBE_PROMPT } from "../shared/transcripts";
 
 const markdown = [
   "# A little room to explore",
@@ -45,6 +46,8 @@ const markdown = [
   '<img src=x onerror="window.__markdownExecuted = true">',
 ];
 const attempts = new Map<string, number>();
+// Requests to read an attachment, and how many of the next ones fail.
+const transcribing = { calls: 0, fail: 0 };
 // The latest chat request a provider received, for assertions about what was sent.
 let lastChat: unknown;
 const website = [
@@ -72,6 +75,19 @@ const fetcher: typeof fetch = async (_url, init) => {
   if (String(_url).endsWith("/files")) return Response.json({ id: `file-api-${crypto.randomUUID()}`, expires_at: Math.floor(Date.now()/1000)+86400 });
   if (String(_url).endsWith("/models")) return Response.json({ data: (listed[new URL(String(_url)).host] ?? []).map((id) => ({ id })) });
   const body = JSON.parse(init?.body as string);
+  if (body.messages[0]?.content === TRANSCRIBE_PROMPT) {
+    const call = ++transcribing.calls;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    if (transcribing.fail > 0) {
+      transcribing.fail--;
+      return new Response("{}", { status: 500 });
+    }
+    return Response.json({
+      model: body.model,
+      choices: [{ message: { content: `# Read page ${call}\n\nA small synthetic screenshot.` }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1100, completion_tokens: 20 },
+    });
+  }
   lastChat = body;
   const content = body.messages.at(-1).content as
     | string
@@ -174,6 +190,8 @@ app.post("/test/reset", async (req, res) => {
   res.json({ ok: true, run });
 });
 app.get("/test/last-chat", (_req, res) => res.json(lastChat ?? null));
+app.get("/test/transcribe", (_req, res) => res.json(transcribing));
+app.post("/test/transcribe/fail", (req, res) => { transcribing.fail = Number(req.query.count ?? 1); res.json(transcribing); });
 // What the stand-in Chat On Steroids was asked to send, and control over its answers.
 app.get("/test/cos/posts", (_req, res) =>
   res.json(cos?.requests.filter(r => r.method === "POST" && r.path === "/v1/inputs").map(r => r.body) ?? []));

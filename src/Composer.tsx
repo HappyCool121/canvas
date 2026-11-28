@@ -223,6 +223,7 @@ export function Composer({
   connected,
   onConnect,
   branchImages,
+  reader,
   branchBytes,
   textarea,
   onDraft,
@@ -252,6 +253,9 @@ export function Composer({
   onConnect: () => void;
   // Images already in the branch this prompt continues.
   branchImages: number;
+  // Set when this model gets attachments as text: the model that reads them,
+  // and whether its provider is connected.
+  reader?: { label: string; providerName: string; ready: boolean };
   branchBytes: number;
   textarea: RefObject<HTMLTextAreaElement | null>;
   onDraft: (draft: string) => void;
@@ -306,7 +310,10 @@ export function Composer({
   const images = canvas.draftImages ?? [];
   const files = canvas.draftFiles ?? [];
   const editing = Boolean(canvas.editingId);
-  const blockedImages = !model.vision && images.length > 0;
+  const seesAttachments = reader ? reader.ready : model.vision;
+  const blockedImages = !seesAttachments && images.length > 0;
+  // The branch's images can't be read without the transcriber's provider.
+  const unreadBranch = Boolean(reader && !reader.ready && branchImages);
   const plan = model.provider === CHATGPT_PLAN;
   // Nothing to choose from: no provider is connected, or listing models failed.
   const needsProvider = !connected && models.length === 0;
@@ -315,12 +322,16 @@ export function Composer({
     !generating &&
     !preparing &&
     !blockedImages &&
+    !unreadBranch &&
     !(plan && !model.vision && branchImages) &&
     Boolean(canvas.draft.trim() || images.length || files.length);
-  const hint = blockedImages
-    ? `${model.label} can’t see ${images.some((image) => image.docx)
-      ? "DOCX pages"
-      : images.some((image) => image.pdf) ? "PDF pages" : "images"}. Choose a model that can.`
+  const kind = images.some((image) => image.docx) ? "DOCX pages" : images.some((image) => image.pdf) ? "PDF pages" : "images";
+  const hint = reader && !reader.ready && (images.length || branchImages)
+    ? `Connect ${reader.providerName} so ${reader.label} can read attachments for ${model.label}, or choose a model that sees images.`
+    : blockedImages
+    ? `${model.label} can’t see ${kind}. Choose a model that can.`
+    : reader && (images.length || branchImages)
+      ? `${reader.label} reads images and pages as text for ${model.label}`
     : !model.vision && branchImages
       ? `${model.label} can’t see the ${branchImages === 1 ? "image" : `${branchImages} images`} in this branch`
       : null;
@@ -441,7 +452,7 @@ export function Composer({
               className="attach-button"
               aria-label="Attach files"
               title={
-                model.vision
+                seesAttachments
                   ? `Attach code or text files, or up to ${Math.max(0, MAX_IMAGES - branchImages - images.length)} more images or document pages`
                   : `Attach code or text files. ${model.label} can’t see images or document pages`
               }
@@ -503,7 +514,7 @@ export function Composer({
             </button>
           )}
           {hint && !needsProvider && (
-            <span className={`model-hint ${blockedImages ? "warn" : ""}`}>
+            <span className={`model-hint ${blockedImages || unreadBranch ? "warn" : ""}`}>
               {hint}
             </span>
           )}

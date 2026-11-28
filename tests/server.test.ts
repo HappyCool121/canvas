@@ -953,3 +953,97 @@ test("workspace preferences are checked per key; canvases can be deleted; fresh 
     await app.close();
   }
 });
+
+test("attachments are read as text by a connected model that sees images, through DeepSeek's Files API", async () => {
+  const { TRANSCRIBE_PROMPT, TRANSCRIBE_REQUEST } = await import("../shared/transcripts");
+  const dir = await mkdtemp(`${tmpdir()}/canvas-transcribe-`);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let chats = 0;
+  const { calls, fetcher } = recorder(async (url) => {
+    if (url.endsWith("/files")) return Response.json({ id: "file-page", expires_at: Math.floor(Date.now() / 1000) + 3600 });
+    chats++;
+    await gate;
+    return Response.json({ model: "deepseek-flash", choices: [{ message: { content: "  # Page one\n\nHello  " }, finish_reason: chats > 1 ? "length" : "stop" }] });
+  });
+  const app = await start({ dataDir: dir, adapter: (preset, settings) => openAICompatible(preset, settings, fetcher) });
+  const transcribe = (body: object) => app.request("/api/transcribe", "POST", body);
+  try {
+    await app.request("/api/workspace/attachments/page", "PUT", undefined, { body: Buffer.from("png-bytes"), headers: { Origin: app.origin, "Content-Type": "image/png" } });
+    await app.request("/api/workspace/attachments/notes", "PUT", undefined, { body: Buffer.from("text"), headers: { Origin: app.origin, "Content-Type": "text/plain;charset=utf-8" } });
+    const body = { attachmentId: "page", provider: "deepseek", model: "deepseek-flash" };
+    // Two requests for the same image and model share one upstream request.
+    const both = Promise.all([transcribe(body), transcribe(body)]);
+    while (!chats) await new Promise((resolve) => setTimeout(resolve, 5));
+    release();
+    const [first, second] = await both;
+    assert.equal(first.status, 200);
+    assert.deepEqual(await first.json(), { text: "# Page one\n\nHello", model: "deepseek-flash", label: "DeepSeek Flash", truncated: false });
+    assert.equal((await second.json()).text, "# Page one\n\nHello");
+    assert.equal(chats, 1);
+    const chat = calls.find((call) => call.url.endsWith("/chat/completions"))!;
+    const sent = JSON.parse(chat.init.body as string);
+    assert.deepEqual(sent.messages, [
+      { role: "system", content: TRANSCRIBE_PROMPT },
+      { role: "user", content: [{ type: "text", text: TRANSCRIBE_REQUEST }, { type: "file", file_id: "file-page" }] },
+    ]);
+    assert.deepEqual(sent.thinking, { type: "disabled" });
+    // A page cut at the output cap says so.
+    assert.equal((await (await transcribe(body)).json()).truncated, true);
+
+    const refused = async (request: object, status: number, code: string) => {
+      const response = await transcribe(request);
+      assert.equal(response.status, status, code);
+      assert.equal(await errorCode(response), code);
+    };
+    await refused({ ...body, model: "deepseek-v4-pro" }, 400, "image_unsupported");
+    await refused({ ...body, provider: "openai", model: "gpt-5.4-mini" }, 401, "transcriber_unavailable");
+    await refused({ ...body, provider: "cos", model: "gpt-6-2" }, 400, "unknown_provider");
+    await refused({ ...body, attachmentId: "notes" }, 400, "missing_attachment");
+    await refused({ ...body, attachmentId: "absent" }, 400, "missing_attachment");
+    await refused({ ...body, attachmentId: "../x" }, 400, "invalid_request");
+    assert.equal(chats, 2, "refusals make no upstream request");
+  } finally { release(); await app.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("a model without a Files API reads attachments inline, and disconnecting stops a reading", async () => {
+  const dir = await mkdtemp(`${tmpdir()}/canvas-transcribe-inline-`);
+  const received: ChatMessage[][] = [];
+  let hold = false;
+  const app = await start({
+    dataDir: dir,
+    connections: [{ id: "openai", key, baseUrl: "https://api.openai.com/v1" }],
+    adapter: () => fake({
+      generate: async (_model, messages, signal, options) => {
+        received.push(messages);
+        assert.match(options?.system ?? "", /transcribe/i);
+        if (hold) await new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new Error("aborted"))));
+        return { ...completion, content: "Read inline" };
+      },
+    }),
+  });
+  try {
+    await app.request("/api/workspace/attachments/pixel", "PUT", undefined, { body: Buffer.from("png-bytes"), headers: { Origin: app.origin, "Content-Type": "image/png" } });
+    const body = { attachmentId: "pixel", provider: "openai", model: "gpt-5.4-mini" };
+    const response = await app.request("/api/transcribe", "POST", body);
+    assert.equal((await response.json()).text, "Read inline");
+    assert.deepEqual(received[0][0].images, [png]);
+    hold = true;
+    const pending = app.request("/api/transcribe", "POST", body);
+    while (received.length < 2) await new Promise((resolve) => setTimeout(resolve, 5));
+    await app.request("/api/providers/openai", "DELETE");
+    const stopped = await pending;
+    assert.equal(stopped.status, 401);
+    assert.equal(await errorCode(stopped), "transcriber_unavailable");
+  } finally { await app.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("the transcriber preference is saved only as a model key or off", async () => {
+  const app = await start();
+  try {
+    const save = (value: unknown) => app.request("/api/workspace/preferences", "PUT", { values: { "canvas.transcriber": value } });
+    assert.equal((await save("deepseek/deepseek-flash")).status, 200);
+    assert.equal((await save("off")).status, 200);
+    assert.equal((await save("not a model")).status, 400);
+  } finally { await app.close(); }
+});
