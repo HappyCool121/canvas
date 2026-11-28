@@ -2339,7 +2339,7 @@ test("ChatGPT plan and API keys coexist, and plan retries stay on their saved ac
   }
 });
 
-test("Chat On Steroids answers through its chats: follow-ups continue a chat, branches open new ones, and a reload never sends twice", { timeout: 90_000 }, async () => {
+test("Chat On Steroids answers through its chats: follow-ups continue a chat, branches become ChatGPT branches, and a reload never sends twice", { timeout: 90_000 }, async () => {
   const { context, page, errors } = await newPage(browser, "/test/reset?key=none&cos=1");
   const posts = async () => (await fetch(origin + "/test/cos/posts")).json();
   try {
@@ -2368,14 +2368,16 @@ test("Chat On Steroids answers through its chats: follow-ups continue a chat, br
     // Down from the answer: the same ChatGPT chat gets only the new prompt.
     await selectMessage(page, first.id);
     await send(page, "More", 2);
-    // Beside it: a new chat with the branch folded into its first message.
+    // Beside it: ChatGPT's own branch of that chat at the answer, with only the new prompt.
     await selectMessage(page, first.id);
     await send(page, "Instead", 3);
     let sent = await posts();
-    assert.deepEqual(sent.map((p) => [p.sessionId ?? null, p.text.split("\n").at(-1)]), [
+    assert.deepEqual(sent.map((p) => [p.sessionId ?? null, p.text]), [
       [null, "Hello"], [sent[0].id, "More"], [null, "Instead"],
     ]);
-    assert.match(sent[2].text, /^This conversation continues from Canvas/);
+    assert.deepEqual(sent[2].branch, { sessionId: sent[0].id, conversationId: sent[2].branch.conversationId, messageId: first.cos.messageId });
+    // Every prompt goes exactly as written: plain, with nothing added by Chat On Steroids.
+    assert.ok(sent.every((p) => p.plain === true));
 
     // A reload while ChatGPT writes leaves the answer retryable, and the retry
     // waits for that same message.

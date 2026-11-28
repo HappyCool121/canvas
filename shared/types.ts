@@ -105,12 +105,11 @@ export type Completion = {
 // chat has seen up to and including this answer, so a follow-up continues the
 // same chat only while Canvas would send exactly that context.
 export type CoSLink = { inputId?: string; sessionId?: string; messageId?: string; digest?: string };
-export type CoSStatus = "off" | "not_found" | "unreachable" | "protocol" | "actions_off" | "connected";
+// `outdated`: a build that frames messages with its own instructions or cuts answers.
+export type CoSStatus = "off" | "not_found" | "unreachable" | "protocol" | "outdated" | "actions_off" | "connected";
 export type CoSState = {
   enabled: boolean;
   status: CoSStatus;
-  // This Chat On Steroids build returns whole answers, not just their first 4,000 characters.
-  fullText?: boolean;
   // This Chat On Steroids build uploads images with a message.
   images?: boolean;
   issue?: PlanIssue;

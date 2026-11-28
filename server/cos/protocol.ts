@@ -5,10 +5,14 @@
 export const PROTOCOL = 1;
 // The route a CoS build offers for an answer's whole text, listed in /v1/health.
 export const TEXT_ROUTE = "/v1/sessions/{id}/messages/{messageId}/text";
-// Longest message POST /v1/inputs accepts.
-export const MAX_TEXT = 64_000;
-// Longest text the other read routes return.
+// Longest text the event and outbox reads return.
 export const TEXT_CAP = 4_000;
+// What a CoS build does beyond its routes, listed in /v1/health's `features`.
+// Canvas needs plain messages: sent as written, with no instructions, Skills or
+// app mention added and no length limit of CoS's own.
+export const PLAIN_FEATURE = "plain-inputs";
+// A new chat may start as ChatGPT's own branch of a recorded chat at one reply.
+export const BRANCH_FEATURE = "branch-inputs";
 // The action a CoS build offers for staging an image, listed in /v1/health's actions.
 export const ATTACH_ROUTE = "POST /v1/attachments";
 // Images a message may carry, and the largest one CoS stages.
@@ -20,6 +24,7 @@ export type Health = {
   protocol: number;
   routes: string[];
   actions: { enabled: boolean; routes: string[] };
+  features?: string[];
   appVersion: string;
 };
 

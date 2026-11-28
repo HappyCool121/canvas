@@ -1,33 +1,45 @@
 // A stand-in for the Chat On Steroids local control API, for tests only. It
-// keeps sessions in memory and answers each message after a short delay.
+// keeps sessions in memory and answers each message after a short delay. By
+// default it is the Canvas build (plain messages, ChatGPT branches, whole
+// answers); `stock` is a build without those.
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { ATTACH_ROUTE, TEXT_CAP, TEXT_ROUTE } from "../server/cos/protocol";
+import { ATTACH_ROUTE, BRANCH_FEATURE, PLAIN_FEATURE, TEXT_CAP, TEXT_ROUTE } from "../server/cos/protocol";
 
 type Row = Record<string, unknown> & { seq: number; position: number; kind: string; text?: string };
 type Session = { id: string; conversationId: string | null; events: Row[]; activeTurnId: string | null };
 type Input = {
   id: string; sessionId: string | null; deliveredSessionId: string | null; conversationId: string | null;
   state: string; delivery: string; messageId: string | null; error: string | null; text: string; model?: string; reasoningEffort?: string;
-  attachmentIds?: string[];
+  attachmentIds?: string[]; branch?: { sessionId: string; conversationId: string; messageId: string };
 };
 // The fields POST /v1/inputs takes; real CoS refuses any other.
 const SEND_FIELDS = ["id", "sessionId", "projectId", "text", "interrupt", "model", "reasoningEffort"];
+// What CoS's page says when ChatGPT offers no Branch in new chat (BRANCH_ERRORS).
+export const BRANCH_UNAVAILABLE = "ChatGPT did not offer Branch in new chat for that reply. Open the original chat, then try again.";
 export type Behavior = {
   // The answer to a delivered message; `null` holds the turn open until release().
   reply: (text: string, session: string) => string | null;
   deliver: "sent" | "not_sent";
   outcome: string;
   chatError: boolean;
+  // An error card ChatGPT shows instead of an answer; the turn then ends failed unless `cardHolds`.
+  card: string | null;
+  cardHolds: boolean;
+  // The page can't make a branch, or CoS refuses one when it is sent.
+  branchFails: boolean;
+  refuseBranch: boolean;
+  // How many whole-text reads answer 503 busy before one succeeds.
+  textBusy: number;
   delayMs: number;
 };
 
-export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolean; fullText?: boolean; attachments?: boolean; protocol?: number; streamLifeMs?: number; streamsBusy?: boolean } = {}) {
-  const settings = { actions: true, modelsReady: true, fullText: true, attachments: true, protocol: 1, streamLifeMs: 30_000, streamsBusy: false, ...options };
+export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolean; fullText?: boolean; attachments?: boolean; protocol?: number; streamLifeMs?: number; streamsBusy?: boolean; stock?: boolean; branching?: boolean } = {}) {
+  const settings = { actions: true, modelsReady: true, fullText: true, attachments: true, protocol: 1, streamLifeMs: 30_000, streamsBusy: false, stock: false, branching: true, ...options };
   const directory = await mkdtemp(path.join(tmpdir(), "canvas-cos-"));
   let token = randomBytes(24).toString("base64url");
   const behavior: Behavior = {
@@ -35,6 +47,11 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
     deliver: "sent",
     outcome: "completed",
     chatError: false,
+    card: null,
+    cardHolds: false,
+    branchFails: false,
+    refuseBranch: false,
+    textBusy: 0,
     delayMs: 20,
   };
   const sessions = new Map<string, Session>();
@@ -56,21 +73,37 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
     return full;
   }
   function deliver(input: Input) {
-    if (behavior.deliver === "not_sent") {
-      Object.assign(input, { state: "failed", delivery: "not_sent", error: "The browser extension isn’t connected" });
+    if (behavior.deliver === "not_sent" || (input.branch && behavior.branchFails)) {
+      Object.assign(input, { state: "failed", delivery: "not_sent", error: input.branch && behavior.branchFails ? BRANCH_UNAVAILABLE : "The browser extension isn’t connected" });
       return;
     }
     const sessionId = input.sessionId ?? input.id;
     let session = sessions.get(sessionId);
-    if (!session) sessions.set(sessionId, session = { id: sessionId, conversationId: null, events: [], activeTurnId: null });
-    session.conversationId ??= `conversation-${sessionId}`;
+    if (!session) {
+      sessions.set(sessionId, session = { id: sessionId, conversationId: null, events: [], activeTurnId: null });
+      // ChatGPT's branch holds its source chat's history up to the reply it was made at.
+      const source = input.branch && sessions.get(input.branch.sessionId);
+      if (source) {
+        const end = source.events.findIndex(row => row.messageId === input.branch!.messageId);
+        for (const { seq: _seq, position: _position, time: _time, ...row } of source.events.slice(0, end + 1))
+          if (row.kind === "user_message" || row.kind === "assistant_message") record(session, { ...row, inputId: undefined, branched: true });
+      }
+    }
+    session.conversationId ??= crypto.randomUUID();
     const turnId = `turn-${++turns}`;
-    const user = record(session, { kind: "user_message", turnId, text: input.text, messageId: `user-${turns}`, inputId: input.id, attachments: input.attachmentIds?.length ?? 0 });
+    const user = record(session, { kind: "user_message", turnId, text: input.text, messageId: crypto.randomUUID(), inputId: input.id, attachments: input.attachmentIds?.length ?? 0 });
     Object.assign(input, { state: "sent", delivery: "sent", deliveredSessionId: sessionId, conversationId: session.conversationId, messageId: user.messageId });
     session.activeTurnId = turnId;
     const finish = (answer: string) => setTimeout(() => {
+      if (behavior.card) {
+        record(session, { kind: "chat_error", turnId, text: behavior.card, blocking: false, recoverable: false });
+        if (behavior.cardHolds) return;
+        record(session, { kind: "turn_end", turnId, outcome: "failed" });
+        session.activeTurnId = null;
+        return;
+      }
       if (behavior.chatError) record(session, { kind: "chat_error", turnId, text: "You’ve reached the usage limit", blocking: true, recoverable: false });
-      else record(session, { kind: "assistant_message", turnId, text: answer, messageId: `answer-${turnId}`, final: true, state: "final", resolvedModel: input.model });
+      else record(session, { kind: "assistant_message", turnId, text: answer, messageId: crypto.randomUUID(), final: true, state: "final", resolvedModel: input.model });
       record(session, { kind: "turn_end", turnId, outcome: behavior.chatError ? "failed" : behavior.outcome });
       session.activeTurnId = null;
     }, behavior.delayMs);
@@ -93,8 +126,9 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
     const port = (server.address() as AddressInfo).port;
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
     const { size, body } = req.method === "POST" ? await readBody(req) : { size: 0, body: undefined };
-    // CoS's body limit: 512 KiB, or 17 MiB for staging an image.
-    if (size > (url.pathname === "/v1/attachments" ? 17 : 0.5) * 1024 * 1024) return reply(res, 413, { error: "body_too_large" });
+    // CoS's body limit: 512 KiB, 16 MiB for a message to the Canvas build, or 17 MiB for staging an image.
+    const limit = url.pathname === "/v1/attachments" ? 17 : url.pathname === "/v1/inputs" && !settings.stock ? 16 : 0.5;
+    if (size > limit * 1024 * 1024) return reply(res, 413, { error: "body_too_large" });
     requests.push({ method: req.method ?? "", path: url.pathname + url.search, headers: req.headers, ...(body ? { body } : {}) });
     if (req.headers.origin !== undefined) return reply(res, 403, { error: "origin_forbidden" });
     if (req.headers.host !== `127.0.0.1:${port}`) return reply(res, 403, { error: "host_forbidden" });
@@ -106,6 +140,7 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
         ok: true, protocol: settings.protocol, appVersion: "2.1.55-test",
         routes: ["/v1/health", "/v1/sessions/{id}/events", ...(settings.fullText ? [TEXT_ROUTE] : [])],
         actions: { enabled: settings.actions, routes: ["POST /v1/inputs", ...(settings.attachments ? [ATTACH_ROUTE] : [])] },
+        ...(settings.stock ? {} : { features: [PLAIN_FEATURE, "whole-text-events", ...(settings.branching ? [BRANCH_FEATURE] : [])] }),
       });
     if (req.method === "GET" && route === "/v1/models")
       return reply(res, 200, settings.modelsReady ? {
@@ -116,7 +151,7 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
         ],
       } : { state: "pending", observedAt: null, models: [] });
     if (req.method === "GET" && route === "/v1/inputs")
-      return reply(res, 200, { inputs: inputs.map(({ text: _text, attachmentIds, ...row }) => ({ ...row, attachments: attachmentIds?.length ?? 0 })), total: inputs.length });
+      return reply(res, 200, { inputs: inputs.map(({ text: _text, attachmentIds, branch: _branch, ...row }) => ({ ...row, attachments: attachmentIds?.length ?? 0 })), total: inputs.length });
     if (req.method === "POST" && route === "/v1/attachments" && settings.attachments) {
       if (!settings.actions) return reply(res, 403, { error: "actions_disabled" });
       if (!/^[^/\\]{1,250}\.(png|jpe?g|webp|gif)$/i.test(body?.name ?? "")) return reply(res, 400, { error: "unsupported_attachment" });
@@ -129,9 +164,10 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
     }
     if (req.method === "POST" && route === "/v1/inputs") {
       if (!settings.actions) return reply(res, 403, { error: "actions_disabled" });
-      const fields = [...SEND_FIELDS, ...(settings.attachments ? ["attachmentIds"] : [])];
+      const fields = [...SEND_FIELDS, ...(settings.attachments ? ["attachmentIds"] : []), ...(settings.stock ? [] : ["plain"]), ...(settings.branching && !settings.stock ? ["branch"] : [])];
       if (!body || Object.keys(body).some(key => !fields.includes(key))) return reply(res, 400, { error: "invalid_body", detail: "unknown field" });
-      if (typeof body.text !== "string" || !body.text.trim()) return reply(res, 400, { error: "invalid_body", detail: "text is not valid" });
+      if (typeof body.text !== "string" || !body.text.trim() || (!body.plain && body.text.length > 64_000)) return reply(res, 400, { error: "invalid_body", detail: "text is not valid" });
+      if (body.branch !== undefined && body.sessionId !== undefined) return reply(res, 400, { error: "invalid_body", detail: "branch is not valid" });
       if (body.attachmentIds?.some((id: string) => !staged.has(id))) return reply(res, 409, { error: "attachment_missing" });
       const existing = inputs.find(row => row.id === body.id);
       if (existing) return reply(res, 200, { input: existing, replayed: true });
@@ -140,11 +176,18 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
         if (!session) return reply(res, 404, { error: "session_not_found" });
         if (session.activeTurnId) return reply(res, 409, { error: "would_interrupt" });
       } else if (sessions.get(body.id)?.conversationId) return reply(res, 409, { error: "already_delivered" });
+      if (body.branch) {
+        const source = sessions.get(body.branch.sessionId);
+        if (!source || behavior.refuseBranch) return reply(res, 409, { error: "branch_refused", detail: "This chat cannot be branched" });
+        if (source.conversationId !== body.branch.conversationId) return reply(res, 409, { error: "branch_refused", detail: "The chat you branched from changed; branch again from its reply" });
+        if (source.activeTurnId) return reply(res, 409, { error: "branch_refused", detail: "Wait until the chat you branch from finishes its turn, then send again" });
+      }
       if (body.model && !["gpt-6", "gpt-6-mini"].includes(body.model)) return reply(res, 409, { error: "model_unknown" });
       const input: Input = {
         id: body.id, sessionId: body.sessionId ?? null, deliveredSessionId: null, conversationId: null,
         state: "queued", delivery: "pending", messageId: null, error: null, text: body.text, model: body.model, reasoningEffort: body.reasoningEffort,
         ...(body.attachmentIds ? { attachmentIds: body.attachmentIds } : {}),
+        ...(body.branch ? { branch: body.branch } : {}),
       };
       inputs.push(input);
       setTimeout(() => deliver(input), behavior.delayMs);
@@ -193,6 +236,7 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
         return;
       }
       if (req.method === "GET" && (match = rest.match(/^\/messages\/([^/]+)\/text$/)) && settings.fullText) {
+        if (behavior.textBusy > 0) { behavior.textBusy--; return reply(res, 503, { error: "busy", detail: "too many journal reads in flight; retry shortly" }); }
         const messageId = decodeURIComponent(match[1]);
         const row = session.events.filter(e => e.kind === "assistant_message" && e.messageId === messageId).at(-1);
         if (!row) return reply(res, 404, { error: "message_not_found" });

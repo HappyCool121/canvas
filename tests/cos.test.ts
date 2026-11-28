@@ -6,14 +6,14 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createApp } from "../server/app";
-import { createCoSBridge, TRUNCATED_NOTE } from "../server/cos";
+import { createCoSBridge, fallbackId } from "../server/cos";
 import { cosDirectories, locate } from "../server/cos/locate";
 import { createHash } from "node:crypto";
-import { digest, followUpMessage, openingMessage, OPENING_NOTE } from "../server/cos/transcript";
-import { MAX_TEXT } from "../server/cos/protocol";
+import { digest, followUpMessage, openingMessage, OPENING_NOTE, SUMMARY_OPENING_NOTE } from "../server/cos/transcript";
 import { ApiError } from "../server/provider";
+import { SUMMARY_PROMPT } from "../shared/graph";
 import type { ChatMessage, ProvidersState } from "../shared/types";
-import { fakeCoS, type FakeCoS } from "./cos-fixture";
+import { BRANCH_UNAVAILABLE, fakeCoS, type FakeCoS } from "./cos-fixture";
 
 const user = (content: string): ChatMessage => ({ role: "user", content });
 const assistant = (content: string): ChatMessage => ({ role: "assistant", content });
@@ -25,7 +25,7 @@ const followUpText = (messages: ChatMessage[]) => followUpMessage(messages).text
 const staging = (cos: FakeCoS) => cos.requests.filter(r => r.method === "POST" && r.path === "/v1/attachments").map(r => r.body!);
 const uuid = () => crypto.randomUUID();
 const bridgeFor = (cos: FakeCoS, extra: Partial<Parameters<typeof createCoSBridge>[0]> = {}) =>
-  createCoSBridge({ directories: [cos.directory], pollMs: 10, streamMs: 2_000, ...extra });
+  createCoSBridge({ directories: [cos.directory], pollMs: 10, streamMs: 2_000, errorMs: 200, ...extra });
 const posts = (cos: FakeCoS) => cos.requests.filter(r => r.method === "POST" && r.path === "/v1/inputs").map(r => r.body!);
 async function using<T>(work: (cos: FakeCoS) => Promise<T>, options?: Parameters<typeof fakeCoS>[0]) {
   const cos = await fakeCoS(options);
@@ -62,14 +62,19 @@ test("reads the endpoint and token, and refuses a missing, unknown or malformed 
   }
 });
 
-test("a new chat gets the prompt as written or the folded branch, within CoS's message limit", () => {
+test("a new chat gets the prompt as written, or starts from the message it follows, with no length limit", () => {
   assert.equal(openingText([user("  Hello  ")]), "Hello");
+  // Only the message the prompt follows goes with it, never the whole branch.
   const folded = openingText([user("First"), assistant("Reply"), user("Second")]);
-  assert.ok(folded.startsWith(OPENING_NOTE));
-  assert.match(folded, /<turn role="user">\nFirst\n<\/turn>\n\n<turn role="assistant">\nReply\n<\/turn>\n\nMy last message:\n\nSecond$/);
+  assert.equal(folded, `${OPENING_NOTE}\n\n<turn role="assistant">\nReply\n</turn>\n\nMy last message:\n\nSecond`);
+  assert.doesNotMatch(folded, /First/);
+  // A summary request sees everything it summarizes.
+  const summary = openingText([user("First"), assistant("Reply"), user(SUMMARY_PROMPT)]);
+  assert.equal(summary, `${SUMMARY_OPENING_NOTE}\n\n<turn role="user">\nFirst\n</turn>\n\n<turn role="assistant">\nReply\n</turn>\n\nMy last message:\n\n${SUMMARY_PROMPT}`);
   assert.equal(followUpText([user("a"), assistant("b"), user(" c ")]), "c");
-  assert.throws(() => openingText([user("x"), assistant("y"), user("z".repeat(MAX_TEXT))]), (e: ApiError) => e.code === "cos_too_long" && /Summarize it/.test(e.message));
-  assert.throws(() => followUpText([user("z".repeat(MAX_TEXT + 1))]), (e: ApiError) => e.code === "cos_too_long");
+  const long = "z".repeat(200_000);
+  assert.equal(followUpText([user(long)]), long);
+  assert.ok(openingText([user("x"), assistant("y"), user(long)]).endsWith(`My last message:\n\n${long}`));
   assert.notEqual(digest([user("a"), assistant("b")]), digest([user("b"), assistant("a")]));
 });
 
@@ -82,25 +87,30 @@ test("a text-only path keeps the digest earlier answers saved, and images change
   assert.notEqual(digest([seeing("a", PNG), assistant("b")]), digest([seeing("a", JPEG), assistant("b")]));
 });
 
-test("images go as numbered uploads, named in a folded branch so each belongs to its turn", () => {
+test("images go as numbered uploads, named in a folded message so each belongs to its turn", () => {
   assert.deepEqual(openingMessage([seeing("What is this?", PNG)]), {
     text: "What is this?", images: [{ name: "image-1.png", data: "iVBORw0KGgo=" }],
   });
   // CoS refuses empty text, so a prompt that is only images names them.
   assert.equal(openingText([seeing("", PNG, JPEG)]), "[Attached: image-1.png, image-2.jpg]");
-  const folded = openingMessage([seeing("Compare", PNG), assistant("Done"), user("And this one?"), assistant("Which?"), seeing("This", JPEG)]);
+  // A new chat gets the images of what it is sent: the prompt's, not the earlier branch's.
+  const started = openingMessage([seeing("Compare", PNG), assistant("Done"), seeing("This", JPEG)]);
+  assert.deepEqual(started.images.map(image => image.name), ["image-1.jpg"]);
+  assert.ok(started.text.endsWith(`<turn role="assistant">\nDone\n</turn>\n\nMy last message:\n\nThis\n\n[Attached: image-1.jpg]`));
+  const folded = openingMessage([seeing("Compare", PNG), assistant("Done"), user("And this one?"), assistant("Which?"), seeing("This", JPEG), assistant("A boat"), user(SUMMARY_PROMPT)]);
   assert.deepEqual(folded.images.map(image => image.name), ["image-1.png", "image-2.jpg"]);
   assert.ok(folded.text.includes(`<turn role="user">\nCompare\n\n[Attached: image-1.png]\n</turn>`));
   assert.ok(folded.text.includes(`<turn role="user">\nAnd this one?\n</turn>`));
-  assert.ok(folded.text.endsWith(`My last message:\n\nThis\n\n[Attached: image-2.jpg]`));
+  assert.ok(folded.text.includes(`<turn role="user">\nThis\n\n[Attached: image-2.jpg]\n</turn>`));
   // A follow-up carries only its own images; the chat holds the others.
   assert.deepEqual(followUpMessage([seeing("Compare", PNG), assistant("Done"), seeing("", JPEG)]), {
     text: "[Attached: image-1.jpg]", images: [{ name: "image-1.jpg", data: "/9j/4AAQ" }],
   });
   const many = Array.from({ length: 11 }, () => PNG);
   assert.equal(followUpMessage([seeing("a", ...many), assistant("b"), seeing("c", ...many)]).images.length, 11);
-  assert.throws(() => openingMessage([seeing("a", ...many), assistant("b"), seeing("c", ...many)]),
-    (e: ApiError) => e.code === "cos_too_many_images" && e.status === 413 && /Summarize it/.test(e.message));
+  assert.equal(openingMessage([seeing("a", ...many), assistant("b"), seeing("c", ...many)]).images.length, 11);
+  assert.throws(() => openingMessage([seeing("a", ...many), assistant("b"), seeing("c", ...many), assistant("d"), user(SUMMARY_PROMPT)]),
+    (e: ApiError) => e.code === "cos_too_many_images" && e.status === 413);
   assert.throws(() => openingMessage([seeing("a", ...many, ...many)]), (e: ApiError) => e.code === "cos_too_many_images" && /fewer/.test(e.message));
   const large = `data:image/png;base64,${Buffer.alloc(12 * 1024 * 1024 + 1).toString("base64")}`;
   assert.throws(() => followUpMessage([seeing("big", large)]), (e: ApiError) => e.code === "attachment_limit");
@@ -126,7 +136,7 @@ test("connecting reports why Chat On Steroids can't be used yet", async () => {
   await using(async cos => {
     const bridge = bridgeFor(cos);
     await bridge.connect();
-    assert.deepEqual(bridge.state(), { enabled: true, status: "connected", fullText: true, images: true });
+    assert.deepEqual(bridge.state(), { enabled: true, status: "connected", images: true });
     // Canvas never sends an Origin, always the listener's own Host and the token.
     const [health] = cos.requests;
     assert.equal(health.path, "/v1/health");
@@ -136,6 +146,15 @@ test("connecting reports why Chat On Steroids can't be used yet", async () => {
     bridge.disconnect();
     assert.deepEqual(bridge.state(), { enabled: false, status: "off" });
   }, { modelsReady: false });
+  // A build that adds its own instructions and cuts answers is never sent to.
+  for (const options of [{ stock: true }, { fullText: false }]) await using(async cos => {
+    const bridge = bridgeFor(cos);
+    await rejects(bridge.connect(), "cos_outdated");
+    assert.equal(bridge.state().status, "outdated");
+    assert.match(bridge.state().issue!.message, /Canvas build/);
+    await rejects(bridge.generate({ model: "gpt-6", messages: [user("Hi")], inputId: uuid(), signal: AbortSignal.timeout(5_000) }), "cos_outdated");
+    assert.equal(posts(cos).length, 0);
+  }, options);
 });
 
 test("lists the account's models with the thinking levels Canvas can choose", async () => {
@@ -158,7 +177,7 @@ test("lists the account's models with the thinking levels Canvas can choose", as
   }, { attachments: false });
 });
 
-test("a new chat uploads every image in its branch, and a follow-up only its own", async () => {
+test("a new chat uploads the images of what it is sent, and a follow-up only its own", async () => {
   await using(async cos => {
     const bridge = bridgeFor(cos);
     await bridge.connect();
@@ -181,11 +200,12 @@ test("a new chat uploads every image in its branch, and a follow-up only its own
     assert.equal(posts(cos)[2].attachmentIds, undefined);
     assert.equal(staging(cos).length, 2);
 
-    // The same words with another image are another path: a new chat gets both images.
+    // The same words with another image are another path: a new chat, with the prompt's image only.
     const other = await bridge.generate({ model: "gpt-6", messages: [seeing("What is this?", JPEG), assistant(first.content), seeing("And this?", JPEG)], parent: first.cos, inputId: uuid(), signal });
     assert.notEqual(other.cos.sessionId, first.cos.sessionId);
-    assert.deepEqual(staging(cos).slice(2).map(body => body.name), ["image-1.jpg", "image-2.jpg"]);
-    assert.equal((posts(cos)[3].attachmentIds as string[]).length, 2);
+    assert.equal(posts(cos)[3].branch, undefined);
+    assert.deepEqual(staging(cos).slice(2).map(body => body.name), ["image-1.jpg"]);
+    assert.equal((posts(cos)[3].attachmentIds as string[]).length, 1);
   });
   await using(async cos => {
     const bridge = bridgeFor(cos);
@@ -206,24 +226,110 @@ test("a follow-up continues the same chat, while a side branch or changed contex
     assert.equal(first.content, "Answer to: Hello");
     assert.equal(first.finishReason, "stop");
     assert.equal(first.cos.sessionId, posts(cos)[0].id);
-    assert.deepEqual(posts(cos)[0], { id: first.cos.sessionId, text: "Hello", model: "gpt-6", reasoningEffort: "medium" });
+    // Every message goes plain: CoS adds nothing to what Canvas sends.
+    assert.deepEqual(posts(cos)[0], { id: first.cos.sessionId, plain: true, text: "Hello", model: "gpt-6", reasoningEffort: "medium" });
 
     const path1 = [user("Hello"), assistant(first.content), user("More")];
     const second = await bridge.generate({ model: "gpt-6", reasoning: "high", messages: path1, parent: first.cos, inputId: uuid(), signal });
     assert.equal(second.cos.sessionId, first.cos.sessionId);
-    assert.deepEqual(posts(cos)[1], { id: posts(cos)[1].id, sessionId: first.cos.sessionId, text: "More", model: "gpt-6", reasoningEffort: "high" });
+    assert.deepEqual(posts(cos)[1], { id: posts(cos)[1].id, sessionId: first.cos.sessionId, plain: true, text: "More", model: "gpt-6", reasoningEffort: "high" });
 
-    // A sibling of "More": the chat has moved on, so this branch gets its own chat.
+    // A sibling of "More": the chat has moved on, so this prompt starts ChatGPT's own branch at
+    // "Hello"'s answer, which holds the chat's history up to there. Only the prompt goes.
+    const source = cos.sessions.get(first.cos.sessionId!)!;
     const sibling = await bridge.generate({ model: "gpt-6", messages: [user("Hello"), assistant(first.content), user("Instead")], parent: first.cos, inputId: uuid(), signal });
     assert.notEqual(sibling.cos.sessionId, first.cos.sessionId);
-    assert.equal(posts(cos)[2].sessionId, undefined);
-    assert.match(posts(cos)[2].text as string, /^This conversation continues from Canvas[\s\S]*My last message:\n\nInstead$/);
+    assert.deepEqual(posts(cos)[2], {
+      id: sibling.cos.sessionId, plain: true, text: "Instead", model: "gpt-6", reasoningEffort: "medium",
+      branch: { sessionId: first.cos.sessionId, conversationId: source.conversationId, messageId: first.cos.messageId },
+    });
+    assert.equal(sibling.content, "Answer to: Instead");
+    // The branch continues like any chat.
+    const deeper = await bridge.generate({ model: "gpt-6", messages: [user("Hello"), assistant(first.content), user("Instead"), assistant(sibling.content), user("Go on")], parent: sibling.cos, inputId: uuid(), signal });
+    assert.equal(deeper.cos.sessionId, sibling.cos.sessionId);
+    assert.equal(posts(cos)[3].text, "Go on");
 
-    // The same parent with different earlier context, as after an edit or a cut.
+    // The same parent with different earlier context, as after a cut: no branch inherits hidden
+    // history, so a new chat starts from the message the prompt follows.
     const third = await bridge.generate({ model: "gpt-6", messages: [user("Hi"), assistant(second.content), user("Next")], parent: second.cos, inputId: uuid(), signal });
     assert.notEqual(third.cos.sessionId, second.cos.sessionId);
+    assert.equal(posts(cos)[4].branch, undefined);
+    assert.equal(posts(cos)[4].text, `${OPENING_NOTE}\n\n<turn role="assistant">\n${second.content}\n</turn>\n\nMy last message:\n\nNext`);
     assert.equal(cos.sessions.size, 3);
     assert.ok(cos.requests.some(r => r.path.includes("/events/stream?")));
+  });
+});
+
+test("a branch ChatGPT can't make goes on as a new chat, once, even across a retry", async () => {
+  await using(async cos => {
+    const bridge = bridgeFor(cos);
+    await bridge.connect();
+    const signal = AbortSignal.timeout(10_000);
+    const first = await bridge.generate({ model: "gpt-6", messages: [user("Hello")], inputId: uuid(), signal });
+    await bridge.generate({ model: "gpt-6", messages: [user("Hello"), assistant(first.content), user("More")], parent: first.cos, inputId: uuid(), signal });
+    const path1 = [user("Hello"), assistant(first.content), user("Instead")];
+
+    // The page reports it couldn't branch: nothing was sent, so a new chat starts at once.
+    cos.behavior.branchFails = true;
+    const inputId = uuid();
+    const result = await bridge.generate({ model: "gpt-6", messages: path1, parent: first.cos, inputId, signal });
+    assert.equal(result.content, "Answer to: Instead");
+    assert.equal(result.cos.sessionId, fallbackId(inputId));
+    const [branchPost, freshPost] = posts(cos).slice(2);
+    assert.equal(branchPost.id, inputId);
+    assert.ok(branchPost.branch);
+    assert.deepEqual(freshPost, { id: fallbackId(inputId), plain: true, text: `${OPENING_NOTE}\n\n<turn role="assistant">\n${first.content}\n</turn>\n\nMy last message:\n\nInstead`, model: "gpt-6", reasoningEffort: "medium" });
+    assert.equal(cos.inputs.find(row => row.id === inputId)?.error, BRANCH_UNAVAILABLE);
+    // A retry of the same attempt, as after a reload, waits for that new chat and sends nothing.
+    const again = await bridge.generate({ model: "gpt-6", messages: path1, parent: first.cos, inputId, signal });
+    assert.equal(again.cos.sessionId, fallbackId(inputId));
+    assert.equal(posts(cos).length, 4);
+
+    // CoS refuses the branch outright: the same fallback, without an error.
+    cos.behavior.branchFails = false;
+    cos.behavior.refuseBranch = true;
+    const refused = uuid();
+    assert.equal((await bridge.generate({ model: "gpt-6", messages: path1, parent: first.cos, inputId: refused, signal })).cos.sessionId, fallbackId(refused));
+    assert.equal(posts(cos).at(-1)!.id, fallbackId(refused));
+    cos.behavior.refuseBranch = false;
+
+    // A source still writing isn't waited for.
+    const source = cos.sessions.get(first.cos.sessionId!)!;
+    source.activeTurnId = "turn-busy";
+    const busy = await bridge.generate({ model: "gpt-6", messages: path1, parent: first.cos, inputId: uuid(), signal });
+    assert.equal(posts(cos).at(-1)!.branch, undefined);
+    assert.equal(busy.cos.sessionId, posts(cos).at(-1)!.id);
+    source.activeTurnId = null;
+
+    // An answer from another provider has no chat to branch: a new chat with that answer.
+    await bridge.generate({ model: "gpt-6", messages: [user("Hi"), assistant("From elsewhere"), user("Next")], inputId: uuid(), signal });
+    assert.match(posts(cos).at(-1)!.text as string, /<turn role="assistant">\nFrom elsewhere\n<\/turn>\n\nMy last message:\n\nNext$/);
+  });
+  // A build without branches starts a new chat the same way.
+  await using(async cos => {
+    const bridge = bridgeFor(cos);
+    await bridge.connect();
+    const signal = AbortSignal.timeout(10_000);
+    const first = await bridge.generate({ model: "gpt-6", messages: [user("Hello")], inputId: uuid(), signal });
+    await bridge.generate({ model: "gpt-6", messages: [user("Hello"), assistant(first.content), user("More")], parent: first.cos, inputId: uuid(), signal });
+    await bridge.generate({ model: "gpt-6", messages: [user("Hello"), assistant(first.content), user("Instead")], parent: first.cos, inputId: uuid(), signal });
+    assert.ok(posts(cos).every(body => body.branch === undefined));
+    assert.match(posts(cos)[2].text as string, /^This conversation continues from Canvas/);
+  }, { branching: false });
+});
+
+test("a summary opens a new chat with the whole branch, never a continued or branched one", async () => {
+  await using(async cos => {
+    const bridge = bridgeFor(cos);
+    await bridge.connect();
+    const signal = AbortSignal.timeout(10_000);
+    const first = await bridge.generate({ model: "gpt-6", messages: [user("Hello")], inputId: uuid(), signal });
+    const summary = await bridge.generate({ model: "gpt-6", messages: [user("Hello"), assistant(first.content), user(SUMMARY_PROMPT)], parent: first.cos, inputId: uuid(), signal });
+    assert.notEqual(summary.cos.sessionId, first.cos.sessionId);
+    const sent = posts(cos)[1];
+    assert.equal(sent.sessionId, undefined);
+    assert.equal(sent.branch, undefined);
+    assert.equal(sent.text, `${SUMMARY_OPENING_NOTE}\n\n<turn role="user">\nHello\n</turn>\n\n<turn role="assistant">\n${first.content}\n</turn>\n\nMy last message:\n\n${SUMMARY_PROMPT}`);
   });
 });
 
@@ -238,23 +344,26 @@ test("answers still arrive by polling when CoS has no event stream to spare", as
   }, { streamsBusy: true });
 });
 
-test("long answers are read whole when CoS offers it, and marked cut when it doesn't", async () => {
-  for (const fullText of [true, false]) {
-    await using(async cos => {
-      cos.behavior.reply = () => "x".repeat(5_000);
-      const bridge = bridgeFor(cos);
-      await bridge.connect();
-      const result = await bridge.generate({ model: "gpt-6", messages: [user("Long")], inputId: uuid(), signal: AbortSignal.timeout(10_000) });
-      if (fullText) {
-        assert.equal(result.content, "x".repeat(5_000));
-        assert.equal(result.finishReason, "stop");
-      } else {
-        assert.equal(result.content, `${"x".repeat(4_000)}\n\n${TRUNCATED_NOTE}`);
-        assert.equal(result.finishReason, "length");
-      }
-      assert.equal(result.cos.digest, digest([user("Long"), assistant(result.content)]));
-    }, { fullText });
-  }
+test("long answers are read whole, and a busy read is tried again, never saved cut", async () => {
+  await using(async cos => {
+    cos.behavior.reply = () => "x".repeat(50_000);
+    const bridge = bridgeFor(cos);
+    await bridge.connect();
+    const signal = AbortSignal.timeout(10_000);
+    cos.behavior.textBusy = 2;
+    const result = await bridge.generate({ model: "gpt-6", messages: [user("Long")], inputId: uuid(), signal });
+    assert.equal(result.content, "x".repeat(50_000));
+    assert.equal(result.finishReason, "stop");
+    assert.equal(result.cos.digest, digest([user("Long"), assistant(result.content)]));
+
+    // Still busy after several tries: an error to retry, and the retry reads without sending again.
+    cos.behavior.textBusy = 100;
+    const inputId = uuid();
+    await rejects(bridge.generate({ model: "gpt-6", messages: [user("Again")], inputId, signal }), "cos_read_failed");
+    cos.behavior.textBusy = 0;
+    assert.equal((await bridge.generate({ model: "gpt-6", messages: [user("Again")], inputId, signal })).content, "x".repeat(50_000));
+    assert.equal(posts(cos).length, 2);
+  });
 });
 
 test("a retry with the same attempt waits for its answer instead of sending again", async () => {
@@ -290,7 +399,19 @@ test("CoS failures become retryable errors on the answer", async () => {
     await assert.rejects(ask(), (error: ApiError) => error.code === "cos_chat_error" && /usage limit/.test(error.message));
     cos.behavior.chatError = false;
     await rejects(bridge.generate({ model: "gpt-7", messages: [user("Hi")], inputId: uuid(), signal: AbortSignal.timeout(5_000) }), "model_unavailable");
-    await rejects(bridge.generate({ model: "gpt-6", messages: [user("x".repeat(MAX_TEXT + 1))], inputId: uuid(), signal: AbortSignal.timeout(5_000) }), "cos_too_long");
+    // No length limit of Canvas's own: a long prompt goes whole, and one CoS can't take is a warning to retry.
+    const long = "y".repeat(300_000);
+    assert.equal((await bridge.generate({ model: "gpt-6", messages: [user(long)], inputId: uuid(), signal: AbortSignal.timeout(10_000) })).content, `Answer to: ${long}`);
+    assert.equal(posts(cos).at(-1)!.text, long);
+    await assert.rejects(bridge.generate({ model: "gpt-6", messages: [user("z".repeat(17 * 1024 * 1024))], inputId: uuid(), signal: AbortSignal.timeout(10_000) }),
+      (error: ApiError) => error.code === "cos_too_long" && error.status === 413 && /Summarize it/.test(error.message));
+    // ChatGPT shows an error card instead of answering, as it does for a message that is too long.
+    cos.behavior.card = "The message you submitted was too long, please reload the conversation and submit something shorter.";
+    await assert.rejects(ask(), (error: ApiError) => error.code === "cos_chat_error" && /submitted was too long/.test(error.message) && /shorten it/.test(error.message));
+    cos.behavior.cardHolds = true;
+    await assert.rejects(ask(), (error: ApiError) => error.code === "cos_chat_error" && /submitted was too long/.test(error.message));
+    cos.behavior.card = null;
+    cos.behavior.cardHolds = false;
     cos.settings.actions = false;
     await rejects(ask(), "cos_actions_off");
     // Switched back on in CoS: the next send works without reconnecting.

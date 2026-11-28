@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
+import { SUMMARY_PROMPT } from "../../shared/graph";
 import type { ChatMessage } from "../../shared/types";
 import { ApiError } from "../provider";
-import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_TEXT } from "./protocol";
+import { MAX_IMAGE_BYTES, MAX_IMAGES } from "./protocol";
 
 type Turn = Pick<ChatMessage, "role" | "content" | "images">;
 // An image as CoS stages it: a file name and the data URL's base64.
@@ -18,8 +19,15 @@ export function digest(messages: Turn[]): string {
     images?.length ? [role, content, images.map(sha256)] : [role, content])));
 }
 
+// A new chat starts from the message its prompt follows, not the whole branch.
 export const OPENING_NOTE =
+  "This conversation continues from Canvas, a branching chat app. The message I'm replying to is below. Reply only to my last message, as the assistant would continue.";
+// A summary has to see everything it summarizes.
+export const SUMMARY_OPENING_NOTE =
   "This conversation continues from Canvas, a branching chat app. Its earlier turns are below. Reply only to my last message, as the assistant would continue.";
+
+// Asks ChatGPT to summarize the branch, as "Branch off → Summarize it" does.
+export const isSummaryRequest = (messages: Turn[]) => messages.at(-1)?.content === SUMMARY_PROMPT;
 
 const EXTENSIONS: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
 
@@ -36,35 +44,29 @@ const attached = (files: Upload[]) => files.length ? `[Attached: ${files.map(fil
 // A folded turn names its images, so ChatGPT can tell which turn each upload belongs to.
 const marked = (content: string, files: Upload[]) => [content.trim(), attached(files)].filter(Boolean).join("\n\n");
 
-// The first message of a new chat for a path. A single prompt goes as written;
-// a longer path is folded into one message, as the chat starts empty. Every
-// image in the path goes with it.
+// The first message of a new chat for a path. A single prompt goes as written.
+// Otherwise the chat starts from the message the prompt follows: that message
+// and the prompt are folded into one, with their images. A summary request
+// folds the whole branch, since it summarizes all of it. There is no length
+// limit here: what ChatGPT refuses comes back as an error on the answer.
 export function openingMessage(messages: Turn[]): Outgoing {
-  const files = uploads(messages);
-  const images = checkedImages(files.flat(), messages.length > 1);
-  const last = messages.at(-1)!;
-  if (messages.length === 1) return { text: checked(last.content.trim() || attached(images), false), images };
-  const turns = messages.slice(0, -1).map(({ role, content }, index) =>
+  const summary = isSummaryRequest(messages);
+  const sent = summary || messages.length < 2 ? messages : messages.slice(-2);
+  const files = uploads(sent);
+  const images = checkedImages(files.flat(), sent.length > 1);
+  const last = sent.at(-1)!;
+  if (sent.length === 1) return { text: last.content.trim() || attached(images), images };
+  const turns = sent.slice(0, -1).map(({ role, content }, index) =>
     `<turn role="${role}">\n${marked(content, files[index])}\n</turn>`);
-  return { text: checked(`${OPENING_NOTE}\n\n${turns.join("\n\n")}\n\nMy last message:\n\n${marked(last.content, files.at(-1)!)}`, true), images };
+  return { text: `${summary ? SUMMARY_OPENING_NOTE : OPENING_NOTE}\n\n${turns.join("\n\n")}\n\nMy last message:\n\n${marked(last.content, files.at(-1)!)}`, images };
 }
 
-// A prompt into the chat that holds the rest of the path, with its own images.
+// A prompt into a chat that already holds what came before it: a continued
+// chat, or ChatGPT's own branch of one. Only the prompt and its own images.
 export function followUpMessage(messages: Turn[]): Outgoing {
   const last = messages.at(-1)!;
   const images = checkedImages(uploads([last])[0], false);
-  return { text: checked(last.content.trim() || attached(images), false), images };
-}
-
-function checked(text: string, folded: boolean): string {
-  if (text.length <= MAX_TEXT) return text;
-  throw new ApiError(
-    413,
-    "cos_too_long",
-    folded
-      ? `This branch is too long to open as a new ChatGPT chat: Chat On Steroids takes ${MAX_TEXT.toLocaleString("en-US")} characters per message. Branch off and choose Summarize it, then retry.`
-      : `This prompt is longer than the ${MAX_TEXT.toLocaleString("en-US")} characters Chat On Steroids takes per message. Shorten it or attach less text.`,
-  );
+  return { text: last.content.trim() || attached(images), images };
 }
 
 function checkedImages(images: Upload[], folded: boolean): Upload[] {

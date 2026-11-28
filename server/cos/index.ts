@@ -1,19 +1,18 @@
+import { createHash } from "node:crypto";
 import type { ChatMessage, CoSLink, CoSState, CoSStatus, Completion, PlanIssue } from "../../shared/types";
 import { COS, COS_NAME, MODEL_ID, REASONING_LEVELS, type ModelInfo } from "../../shared/models";
 import { ApiError } from "../provider";
 import { cosClient, CoSError, type CoSClient } from "./client";
 import { cosDirectories, locate } from "./locate";
-import { ATTACH_ROUTE, PROTOCOL, TEXT_CAP, TEXT_ROUTE, type Event, type Events, type Health, type Input, type Inputs, type MessageText, type Models, type SessionDetail, type Staged } from "./protocol";
-import { digest, followUpMessage, openingMessage } from "./transcript";
-
-export const TRUNCATED_NOTE =
-  `*Chat On Steroids returned only the first ${TEXT_CAP.toLocaleString("en-US")} characters of this answer. Update it to a build that returns whole answers.*`;
+import { ATTACH_ROUTE, BRANCH_FEATURE, PLAIN_FEATURE, PROTOCOL, TEXT_ROUTE, type Event, type Events, type Health, type Input, type Inputs, type MessageText, type Models, type SessionDetail, type Staged } from "./protocol";
+import { digest, followUpMessage, isSummaryRequest, openingMessage, type Outgoing } from "./transcript";
 
 const ISSUES: Record<Exclude<CoSStatus, "off" | "connected">, PlanIssue> = {
   not_found: { code: "cos_not_found", message: "Chat On Steroids isn’t running with its local control API. Open it and turn on Settings → General → For developers → Local control API." },
   unreachable: { code: "cos_unreachable", message: "Canvas couldn’t reach Chat On Steroids. Make sure it’s running with its local control API on, then try again." },
   protocol: { code: "cos_protocol", message: "This Chat On Steroids version uses a control API Canvas doesn’t know. Update Canvas or Chat On Steroids." },
   actions_off: { code: "cos_actions_off", message: "Turn on Allow actions under Local control API in Chat On Steroids, so Canvas can send messages." },
+  outdated: { code: "cos_outdated", message: "This Chat On Steroids build adds its own coding instructions to every message and cuts long answers. Run the Canvas build of Chat On Steroids, then check again." },
 };
 const MODELS_UNKNOWN = "Chat On Steroids hasn’t read your ChatGPT models yet. Open its model picker once, then refresh.";
 const TEXT_ONLY = "This Chat On Steroids build sends text only. Update it to send images, or choose a model that sees images.";
@@ -25,8 +24,31 @@ export const cosIssue = (error: unknown): PlanIssue =>
 export const cosDisconnected = () => new ApiError(503, "cos_disconnected", "Chat On Steroids was disconnected. Your prompt is saved; connect it again to retry.");
 
 const EVENT_KINDS = ["user_message", "assistant_message", "turn_end", "chat_error"];
+// ChatGPT's own conversation and message ids. Only these name a reply ChatGPT can branch at.
+const NATIVE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SESSION_ID = /^[0-9a-z-]{8,64}$/;
+// How CoS says a page couldn't make a branch (its BRANCH_ERRORS): nothing was sent.
+const BRANCH_FAILURES = ["ChatGPT did not offer Branch in new chat", "That reply is no longer in the original ChatGPT chat"];
+const TOO_LONG = "Chat On Steroids couldn’t take a prompt this long. Shorten it, or Branch off and choose Summarize it, then retry.";
 const LEVELS = new Set<string>(REASONING_LEVELS);
 const failedRow = (row: Input) => ["failed", "cancelled"].includes(row.state) && row.delivery === "not_sent";
+const branchFailure = (row: Input) => BRANCH_FAILURES.some(start => row.error?.startsWith(start));
+// A message CoS proved it never sent, with its row, so a failed branch can fall back.
+class NotSent extends ApiError {
+  constructor(public row: Input) {
+    super(502, "cos_not_sent", `Chat On Steroids couldn’t send this message to ChatGPT${row.error ? `: ${row.error.slice(0, 300)}` : ""}. Your prompt is saved; you can retry.`);
+  }
+}
+// ChatGPT showed an error card in the chat instead of an answer, such as "The message you submitted was too long".
+const shownError = (text: string) =>
+  `ChatGPT showed an error instead of an answer: “${text.trim().slice(0, 300)}”. If your prompt is very long, shorten it or Branch off and choose Summarize it. Your prompt is saved; you can retry.`;
+
+// The outbox id of the new chat a branch falls back to. It follows from the
+// branch's own id, so a retry after a reload finds that chat instead of opening another.
+export function fallbackId(inputId: string): string {
+  const hex = createHash("sha256").update(`canvas-cos-fallback:${inputId}`).digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${(8 | (parseInt(hex[16], 16) & 3)).toString(16)}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
 const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
   const timer = setTimeout(() => { signal.removeEventListener("abort", stop); resolve(); }, ms);
   const stop = () => { clearTimeout(timer); reject(signal.reason); };
@@ -51,12 +73,15 @@ export function createCoSBridge({
   waitMs = 30 * 60_000,
   pollMs = 2_000,
   streamMs = 60_000,
-}: { directories?: string[]; fetcher?: typeof fetch; waitMs?: number; pollMs?: number; streamMs?: number } = {}) {
+  // How long a ChatGPT error card may stand with no answer after it before the attempt fails.
+  errorMs = 60_000,
+}: { directories?: string[]; fetcher?: typeof fetch; waitMs?: number; pollMs?: number; streamMs?: number; errorMs?: number } = {}) {
   let enabled = false;
   let status: CoSStatus = "off";
-  let fullText = false;
   // This CoS build stages images for a message.
   let images = false;
+  // This CoS build starts a new chat as ChatGPT's own branch of another.
+  let branching = false;
   let link: Link | undefined;
   let catalog: { until: number; images: boolean; models: ModelInfo[] } | undefined;
 
@@ -64,7 +89,6 @@ export function createCoSBridge({
     return {
       enabled,
       status,
-      ...(fullText && status === "connected" ? { fullText } : {}),
       ...(images && status === "connected" ? { images } : {}),
       ...(status !== "off" && status !== "connected" ? { issue: ISSUES[status] } : {}),
     };
@@ -73,7 +97,7 @@ export function createCoSBridge({
     status = next;
     link = undefined;
     const issue = ISSUES[next];
-    throw new ApiError(next === "actions_off" ? 403 : 503, next === "actions_off" ? "cos_actions_off" : "cos_unavailable", issue.message);
+    throw new ApiError(next === "actions_off" ? 403 : 503, next === "actions_off" ? "cos_actions_off" : next === "outdated" ? "cos_outdated" : "cos_unavailable", issue.message);
   }
   // Reads the endpoint and token again each time: CoS writes a new token per launch.
   async function open(signal?: AbortSignal): Promise<Link> {
@@ -89,7 +113,10 @@ export function createCoSBridge({
       failed("unreachable");
     }
     if (health.protocol !== PROTOCOL) failed("protocol");
-    fullText = Array.isArray(health.routes) && health.routes.includes(TEXT_ROUTE);
+    // Only the Canvas build sends messages as written and returns answers whole.
+    const features = Array.isArray(health.features) ? health.features : [];
+    if (!Array.isArray(health.routes) || !health.routes.includes(TEXT_ROUTE) || !features.includes(PLAIN_FEATURE)) failed("outdated");
+    branching = features.includes(BRANCH_FEATURE);
     images = Array.isArray(health.actions?.routes) && health.actions.routes.includes(ATTACH_ROUTE);
     link = { client, health };
     status = health.actions?.enabled ? "connected" : "actions_off";
@@ -128,8 +155,8 @@ export function createCoSBridge({
     status = "off";
     link = undefined;
     catalog = undefined;
-    fullText = false;
     images = false;
+    branching = false;
   }
 
   async function models(signal?: AbortSignal): Promise<ModelInfo[]> {
@@ -196,7 +223,8 @@ export function createCoSBridge({
   // and whose latest answer is still the prompt's parent.
   async function continuation(client: CoSClient, parent: CoSLink | undefined, messages: ChatMessage[], signal: AbortSignal) {
     const sessionId = parent?.sessionId;
-    if (!sessionId || !parent.messageId || !parent.digest || messages.length < 3) return;
+    // A summary always opens a new chat with the whole branch: a chat may hold only part of it.
+    if (!sessionId || !parent.messageId || !parent.digest || messages.length < 3 || isSummaryRequest(messages)) return;
     if (!/^[0-9a-z-]{8,64}$/.test(sessionId) || digest(messages.slice(0, -1)) !== parent.digest) return;
     let detail: SessionDetail;
     try {
@@ -215,6 +243,26 @@ export function createCoSBridge({
     return { sessionId, from: head.nextFrom };
   }
 
+  // Where ChatGPT can branch for this prompt: the parent answer, in its chat, when
+  // that chat still holds exactly the context Canvas would send (the same digest
+  // gate as continuing) and isn't writing. A busy source isn't waited for.
+  async function branchPoint(client: CoSClient, parent: CoSLink | undefined, messages: ChatMessage[], signal: AbortSignal) {
+    const sessionId = parent?.sessionId;
+    const messageId = parent?.messageId;
+    if (!branching || !sessionId || !messageId || !parent.digest || messages.length < 3 || isSummaryRequest(messages)) return;
+    if (!SESSION_ID.test(sessionId) || !NATIVE_ID.test(messageId) || digest(messages.slice(0, -1)) !== parent.digest) return;
+    let detail: SessionDetail;
+    try {
+      detail = await client.get<SessionDetail>(`/v1/sessions/${sessionId}?live=1`, signal);
+    } catch (error) {
+      if (error instanceof CoSError && error.status === 404) return;
+      throw error;
+    }
+    const conversationId = detail.session?.conversationId;
+    if (!conversationId || !NATIVE_ID.test(conversationId) || detail.live?.activeTurnId || detail.live?.stopPending) return;
+    return { sessionId, conversationId, messageId };
+  }
+
   // Follows the chat until the turn our message started ends.
   async function answer(client: CoSClient, sessionId: string, inputId: string, from: number, signal: AbortSignal) {
     const deadline = Date.now() + waitMs;
@@ -225,6 +273,9 @@ export function createCoSBridge({
     let ended: Event | undefined;
     let endedAt = 0;
     let delivered = false;
+    // The last error card ChatGPT showed in this turn, and since when it stands with no answer.
+    let shown: string | undefined;
+    let shownAt = 0;
     const read = (event: Event) => {
       if (typeof event.seq === "number") cursor = Math.max(cursor, event.seq + 1);
       if (event.unreadable) return;
@@ -234,19 +285,27 @@ export function createCoSBridge({
         return;
       }
       if (!started || (turnId && event.turnId && event.turnId !== turnId)) return;
-      if (event.kind === "assistant_message" && event.final) final = event;
-      else if (event.kind === "chat_error" && event.blocking)
+      if (event.kind === "assistant_message") {
+        shownAt = 0;
+        if (event.final) final = event;
+      } else if (event.kind === "chat_error" && event.blocking)
         throw new ApiError(502, "cos_chat_error", `ChatGPT reported an error in Chat On Steroids: ${event.message?.text?.slice(0, 300) || "no details"}. Your prompt is saved; you can retry.`);
-      else if (event.kind === "turn_end" && !ended) { ended = event; endedAt = Date.now(); }
+      else if (event.kind === "chat_error" && event.message?.text?.trim()) {
+        shown = event.message.text;
+        if (!event.recoverable) shownAt = Date.now();
+      } else if (event.kind === "turn_end" && !ended) { ended = event; endedAt = Date.now(); }
     };
     // Done at the turn's end once its final answer is in, or a moment later without one.
     const done = () => Boolean(ended && (final || Date.now() - endedAt > 5_000));
+    // An error card that ChatGPT keeps showing, with no answer after it, ends the wait.
+    const refused = () => Boolean(shownAt && !final && Date.now() - shownAt > errorMs);
     const poll = async () => {
       const page = await client.get<Events>(`/v1/sessions/${sessionId}/events?from=${cursor}&kinds=${EVENT_KINDS.join(",")}&limit=100`, signal);
       for (const event of [...page.events].sort((a, b) => a.seq - b.seq)) read(event);
       cursor = Math.max(cursor, page.nextFrom);
     };
     while (!done()) {
+      if (refused()) throw new ApiError(502, "cos_chat_error", shownError(shown!));
       if (Date.now() > deadline)
         throw new ApiError(504, "cos_waiting", delivered || started
           ? "ChatGPT is still answering in Chat On Steroids. Retry to keep waiting for this answer; it won’t be sent again."
@@ -259,8 +318,7 @@ export function createCoSBridge({
         }
         if (started) continue;
         const row = await findInput(client, inputId, signal);
-        if (row && failedRow(row))
-          throw new ApiError(502, "cos_not_sent", `Chat On Steroids couldn’t send this message to ChatGPT${row.error ? `: ${row.error.slice(0, 300)}` : ""}. Your prompt is saved; you can retry.`);
+        if (row && failedRow(row)) throw new NotSent(row);
         if (row?.delivery === "sent") delivered = true;
         await sleep(pollMs, signal);
         continue;
@@ -268,11 +326,14 @@ export function createCoSBridge({
       if (ended) { await sleep(Math.min(pollMs, 1_000), signal); await poll(); continue; }
       // Then follow the chat's live events, falling back to polling when CoS
       // has no stream to spare.
-      const life = AbortSignal.any([signal, AbortSignal.timeout(Math.min(streamMs, Math.max(1, deadline - Date.now())))]);
+      const until = Math.min(deadline, shownAt ? shownAt + errorMs + 1 : Infinity);
+      const life = AbortSignal.any([signal, AbortSignal.timeout(Math.min(streamMs, Math.max(1, until - Date.now())))]);
       try {
         for await (const event of client.stream(sessionId, cursor, EVENT_KINDS, life)) {
+          const before = shownAt;
           read(event);
-          if (ended) break;
+          // An error card shortens how long to listen for an answer.
+          if (ended || shownAt !== before) break;
         }
       } catch (error) {
         if (signal.aborted) throw error;
@@ -283,6 +344,8 @@ export function createCoSBridge({
       }
     }
     const outcome = (ended as Event | undefined)?.outcome;
+    // What ChatGPT showed instead of an answer says more than the turn's outcome.
+    if (!final && shown) throw new ApiError(502, "cos_chat_error", shownError(shown));
     if (!final || !["completed", "unknown", "interrupted"].includes(outcome ?? ""))
       throw new ApiError(502, "cos_turn_failed", outcome && outcome !== "completed"
         ? `ChatGPT’s answer ${outcome === "stopped" ? "was stopped" : outcome === "failed" ? "failed" : "stalled"} in Chat On Steroids. Your prompt is saved; you can retry.`
@@ -290,20 +353,29 @@ export function createCoSBridge({
     return { final, interrupted: outcome === "interrupted" };
   }
 
-  // The answer as Markdown export reads it, whole, when this CoS build offers that;
-  // otherwise the event's text, which CoS cuts at 4,000 characters.
+  // The answer whole, as Markdown export reads it: links and drawn tables as
+  // Markdown, never the event's text cut at 4,000 characters. A busy read is
+  // tried again; one that still fails is an error to retry, which reads again
+  // and never sends the message a second time.
   async function wholeText(client: CoSClient, sessionId: string, event: Event, signal: AbortSignal) {
-    const text = event.message?.text ?? "";
-    if (fullText && event.messageId) {
+    const unread = () => new ApiError(502, "cos_read_failed", "Chat On Steroids couldn’t return this whole answer just now. Retry to read it again; your prompt won’t be sent twice.");
+    if (!event.messageId) {
+      const text = event.message?.text;
+      if (typeof text === "string" && !event.message?.truncated) return { content: text, cut: false };
+      throw unread();
+    }
+    for (let attempt = 0; ; attempt++) {
       try {
         const whole = await client.get<MessageText>(`/v1/sessions/${sessionId}/messages/${encodeURIComponent(event.messageId)}/text`, signal);
-        if (typeof whole.text === "string") return { content: whole.text, cut: whole.truncated };
+        if (typeof whole.text !== "string") throw unread();
+        return { content: whole.text, cut: whole.truncated === true };
       } catch (error) {
         if (signal.aborted) throw error;
+        const transient = error instanceof CoSError && (error.status === 0 || error.status === 503 || error.status === 504);
+        if (!transient || attempt >= 5) throw unread();
+        await sleep(Math.min(pollMs * 2 ** attempt, 8_000), signal);
       }
     }
-    if (!event.message?.truncated) return { content: text, cut: false };
-    return { content: `${text.trimEnd()}\n\n${TRUNCATED_NOTE}`, cut: true };
   }
 
   // Ends what Canvas started when the person disconnects mid-answer.
@@ -323,21 +395,18 @@ export function createCoSBridge({
     if (!offered) throw new ApiError(404, "model_unavailable", `${COS_NAME} doesn’t list this model for your ChatGPT account. Choose another model.`);
     const effort = reasoning && offered.efforts?.includes(reasoning) ? reasoning : offered.defaultEffort!;
     let sessionId = inputId;
+    // The outbox id being waited for: this attempt's, or its fresh-chat fallback's.
+    let id = inputId;
     let used: CoSClient | undefined;
     try {
       return await withClient(async client => {
         used = client;
         if (status === "actions_off") failed("actions_off");
+        // Run again from the start when CoS restarted mid-request.
+        ({ id, sessionId } = { id: inputId, sessionId: inputId });
         let from = 0;
-        const existing = await findInput(client, inputId, signal);
-        if (existing) {
-          // A retry of an attempt CoS already holds: wait for it, never send again.
-          if (failedRow(existing)) throw new ApiError(502, "cos_not_sent", "Chat On Steroids couldn’t send this message to ChatGPT. Your prompt is saved; you can retry.");
-          sessionId = existing.deliveredSessionId ?? existing.sessionId ?? inputId;
-        } else {
-          const target = await continuation(client, parent, messages, signal);
-          if (target) ({ sessionId, from } = target);
-          const { text, images: uploads } = target ? followUpMessage(messages) : openingMessage(messages);
+        // Every message goes plain: exactly what Canvas sends, nothing added by CoS.
+        async function send(body: Record<string, unknown>, { text, images: uploads }: Outgoing) {
           if (uploads.length && !images) throw new ApiError(400, "image_unsupported", TEXT_ONLY);
           // Staged one at a time, each within CoS's body limit, then named on the send.
           const attachmentIds: string[] = [];
@@ -345,8 +414,8 @@ export function createCoSBridge({
             attachmentIds.push((await client.post<Staged>("/v1/attachments", upload, signal)).attachment.id);
           try {
             await client.post("/v1/inputs", {
-              id: inputId,
-              ...(target ? { sessionId } : {}),
+              ...body,
+              plain: true,
               text,
               model,
               reasoningEffort: effort,
@@ -354,10 +423,57 @@ export function createCoSBridge({
             }, signal);
           } catch (error) {
             // A new chat named by this id already got it: wait for its answer.
-            if (!(error instanceof CoSError && error.code === "already_delivered")) throw error;
+            if (error instanceof CoSError && error.code === "already_delivered") return;
+            if (error instanceof CoSError && error.code === "body_too_large") throw new ApiError(413, "cos_too_long", TOO_LONG);
+            throw error;
           }
         }
-        const { final, interrupted } = await answer(client, sessionId, inputId, from, signal);
+        // A new chat that starts from the message the prompt follows.
+        const fresh = async (outboxId: string) => {
+          await send({ id: outboxId }, openingMessage(messages));
+          ({ id, sessionId, from } = { id: outboxId, sessionId: outboxId, from: 0 });
+        };
+        const fallback = fallbackId(inputId);
+        let branched = false;
+        const existing = await findInput(client, inputId, signal);
+        if (existing && failedRow(existing)) {
+          // A branch the page couldn't make went on as a new chat, or goes on as one now.
+          const again = await findInput(client, fallback, signal);
+          if (again) {
+            if (failedRow(again)) throw new NotSent(again);
+            ({ id, sessionId } = { id: fallback, sessionId: again.deliveredSessionId ?? again.sessionId ?? fallback });
+          } else if (branchFailure(existing)) await fresh(fallback);
+          else throw new NotSent(existing);
+        } else if (existing) {
+          // A retry of an attempt CoS already holds: wait for it, never send again.
+          sessionId = existing.deliveredSessionId ?? existing.sessionId ?? inputId;
+        } else {
+          const target = await continuation(client, parent, messages, signal);
+          const point = target ? undefined : await branchPoint(client, parent, messages, signal);
+          if (target) {
+            ({ sessionId, from } = target);
+            await send({ id: inputId, sessionId }, followUpMessage(messages));
+          } else if (point) {
+            // ChatGPT's own branch keeps the chat's history up to that answer: only the prompt goes.
+            try {
+              await send({ id: inputId, branch: point }, followUpMessage(messages));
+              branched = true;
+            } catch (error) {
+              if (!(error instanceof CoSError && error.code === "branch_refused")) throw error;
+              await fresh(fallback);
+            }
+          } else await fresh(inputId);
+        }
+        let turn: Awaited<ReturnType<typeof answer>>;
+        try {
+          turn = await answer(client, sessionId, id, from, signal);
+        } catch (error) {
+          // Nothing reached ChatGPT from a branch it couldn't make: open a new chat instead.
+          if (!(error instanceof NotSent) || id !== inputId || !(branched || branchFailure(error.row))) throw error;
+          await fresh(fallback);
+          turn = await answer(client, sessionId, id, from, signal);
+        }
+        const { final, interrupted } = turn;
         const { content, cut } = await wholeText(client, sessionId, final, signal);
         if (!content.trim()) throw new ApiError(502, "invalid_response", "Chat On Steroids returned an empty answer. Your prompt is saved; you can retry.");
         return {
@@ -373,7 +489,7 @@ export function createCoSBridge({
       }, signal);
     } catch (error) {
       if (signal.aborted && signal.reason instanceof ApiError && signal.reason.code === "cos_disconnected" && used)
-        await abandon(used, sessionId, inputId).catch(() => {});
+        await abandon(used, sessionId, id).catch(() => {});
       throw refusal(error);
     }
   }
