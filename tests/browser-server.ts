@@ -177,6 +177,8 @@ app.get("/test/last-chat", (_req, res) => res.json(lastChat ?? null));
 // What the stand-in Chat On Steroids was asked to send, and control over its answers.
 app.get("/test/cos/posts", (_req, res) =>
   res.json(cos?.requests.filter(r => r.method === "POST" && r.path === "/v1/inputs").map(r => r.body) ?? []));
+app.get("/test/cos/staged", (_req, res) =>
+  res.json([...(cos?.staged.values() ?? [])].map(({ name, bytes }) => ({ name, size: bytes.length }))));
 app.post("/test/cos/hold", (_req, res) => { if (cos) cos.behavior.reply = () => null; res.json({ ok: true }); });
 app.post("/test/cos/release", (_req, res) => {
   if (cos) {

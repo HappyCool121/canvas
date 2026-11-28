@@ -6,14 +6,17 @@ import type { AddressInfo } from "node:net";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { TEXT_CAP, TEXT_ROUTE } from "../server/cos/protocol";
+import { ATTACH_ROUTE, TEXT_CAP, TEXT_ROUTE } from "../server/cos/protocol";
 
 type Row = Record<string, unknown> & { seq: number; position: number; kind: string; text?: string };
 type Session = { id: string; conversationId: string | null; events: Row[]; activeTurnId: string | null };
 type Input = {
   id: string; sessionId: string | null; deliveredSessionId: string | null; conversationId: string | null;
   state: string; delivery: string; messageId: string | null; error: string | null; text: string; model?: string; reasoningEffort?: string;
+  attachmentIds?: string[];
 };
+// The fields POST /v1/inputs takes; real CoS refuses any other.
+const SEND_FIELDS = ["id", "sessionId", "projectId", "text", "interrupt", "model", "reasoningEffort"];
 export type Behavior = {
   // The answer to a delivered message; `null` holds the turn open until release().
   reply: (text: string, session: string) => string | null;
@@ -23,8 +26,8 @@ export type Behavior = {
   delayMs: number;
 };
 
-export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolean; fullText?: boolean; protocol?: number; streamLifeMs?: number; streamsBusy?: boolean } = {}) {
-  const settings = { actions: true, modelsReady: true, fullText: true, protocol: 1, streamLifeMs: 30_000, streamsBusy: false, ...options };
+export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolean; fullText?: boolean; attachments?: boolean; protocol?: number; streamLifeMs?: number; streamsBusy?: boolean } = {}) {
+  const settings = { actions: true, modelsReady: true, fullText: true, attachments: true, protocol: 1, streamLifeMs: 30_000, streamsBusy: false, ...options };
   const directory = await mkdtemp(path.join(tmpdir(), "canvas-cos-"));
   let token = randomBytes(24).toString("base64url");
   const behavior: Behavior = {
@@ -36,6 +39,8 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
   };
   const sessions = new Map<string, Session>();
   const inputs: Input[] = [];
+  // Images staged by POST /v1/attachments, by id.
+  const staged = new Map<string, { name: string; bytes: Buffer }>();
   const requests: Array<{ method: string; path: string; headers: IncomingMessage["headers"]; body?: Record<string, unknown> }> = [];
   const listeners = new Map<string, Set<(row: Row) => void>>();
   const held = new Map<string, () => void>();
@@ -60,7 +65,7 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
     if (!session) sessions.set(sessionId, session = { id: sessionId, conversationId: null, events: [], activeTurnId: null });
     session.conversationId ??= `conversation-${sessionId}`;
     const turnId = `turn-${++turns}`;
-    const user = record(session, { kind: "user_message", turnId, text: input.text, messageId: `user-${turns}`, inputId: input.id });
+    const user = record(session, { kind: "user_message", turnId, text: input.text, messageId: `user-${turns}`, inputId: input.id, attachments: input.attachmentIds?.length ?? 0 });
     Object.assign(input, { state: "sent", delivery: "sent", deliveredSessionId: sessionId, conversationId: session.conversationId, messageId: user.messageId });
     session.activeTurnId = turnId;
     const finish = (answer: string) => setTimeout(() => {
@@ -82,12 +87,14 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     const text = Buffer.concat(chunks).toString("utf8");
-    return text ? JSON.parse(text) : undefined;
+    return { size: Buffer.byteLength(text), body: text ? JSON.parse(text) : undefined };
   }
   const server = createServer(async (req, res) => {
     const port = (server.address() as AddressInfo).port;
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
-    const body = req.method === "POST" ? await readBody(req) : undefined;
+    const { size, body } = req.method === "POST" ? await readBody(req) : { size: 0, body: undefined };
+    // CoS's body limit: 512 KiB, or 17 MiB for staging an image.
+    if (size > (url.pathname === "/v1/attachments" ? 17 : 0.5) * 1024 * 1024) return reply(res, 413, { error: "body_too_large" });
     requests.push({ method: req.method ?? "", path: url.pathname + url.search, headers: req.headers, ...(body ? { body } : {}) });
     if (req.headers.origin !== undefined) return reply(res, 403, { error: "origin_forbidden" });
     if (req.headers.host !== `127.0.0.1:${port}`) return reply(res, 403, { error: "host_forbidden" });
@@ -98,7 +105,7 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
       return reply(res, 200, {
         ok: true, protocol: settings.protocol, appVersion: "2.1.55-test",
         routes: ["/v1/health", "/v1/sessions/{id}/events", ...(settings.fullText ? [TEXT_ROUTE] : [])],
-        actions: { enabled: settings.actions, routes: ["POST /v1/inputs"] },
+        actions: { enabled: settings.actions, routes: ["POST /v1/inputs", ...(settings.attachments ? [ATTACH_ROUTE] : [])] },
       });
     if (req.method === "GET" && route === "/v1/models")
       return reply(res, 200, settings.modelsReady ? {
@@ -109,9 +116,23 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
         ],
       } : { state: "pending", observedAt: null, models: [] });
     if (req.method === "GET" && route === "/v1/inputs")
-      return reply(res, 200, { inputs: inputs.map(({ text: _text, ...row }) => row), total: inputs.length });
+      return reply(res, 200, { inputs: inputs.map(({ text: _text, attachmentIds, ...row }) => ({ ...row, attachments: attachmentIds?.length ?? 0 })), total: inputs.length });
+    if (req.method === "POST" && route === "/v1/attachments" && settings.attachments) {
+      if (!settings.actions) return reply(res, 403, { error: "actions_disabled" });
+      if (!/^[^/\\]{1,250}\.(png|jpe?g|webp|gif)$/i.test(body?.name ?? "")) return reply(res, 400, { error: "unsupported_attachment" });
+      if (typeof body.data !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(body.data)) return reply(res, 400, { error: "invalid_body" });
+      const bytes = Buffer.from(body.data, "base64");
+      if (bytes.length > 12 * 1024 * 1024) return reply(res, 413, { error: "attachment_too_large" });
+      const id = crypto.randomUUID();
+      staged.set(id, { name: body.name, bytes });
+      return reply(res, 201, { attachment: { id, name: body.name, size: bytes.length, mimeType: `image/${body.name.split(".").at(-1).toLowerCase().replace("jpg", "jpeg")}` } });
+    }
     if (req.method === "POST" && route === "/v1/inputs") {
       if (!settings.actions) return reply(res, 403, { error: "actions_disabled" });
+      const fields = [...SEND_FIELDS, ...(settings.attachments ? ["attachmentIds"] : [])];
+      if (!body || Object.keys(body).some(key => !fields.includes(key))) return reply(res, 400, { error: "invalid_body", detail: "unknown field" });
+      if (typeof body.text !== "string" || !body.text.trim()) return reply(res, 400, { error: "invalid_body", detail: "text is not valid" });
+      if (body.attachmentIds?.some((id: string) => !staged.has(id))) return reply(res, 409, { error: "attachment_missing" });
       const existing = inputs.find(row => row.id === body.id);
       if (existing) return reply(res, 200, { input: existing, replayed: true });
       if (body.sessionId !== undefined) {
@@ -123,6 +144,7 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
       const input: Input = {
         id: body.id, sessionId: body.sessionId ?? null, deliveredSessionId: null, conversationId: null,
         state: "queued", delivery: "pending", messageId: null, error: null, text: body.text, model: body.model, reasoningEffort: body.reasoningEffort,
+        ...(body.attachmentIds ? { attachmentIds: body.attachmentIds } : {}),
       };
       inputs.push(input);
       setTimeout(() => deliver(input), behavior.delayMs);
@@ -192,6 +214,7 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
     behavior,
     sessions,
     inputs,
+    staged,
     requests,
     get token() { return token; },
     // Finishes a held answer.

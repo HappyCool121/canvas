@@ -3,8 +3,8 @@ import { COS, COS_NAME, MODEL_ID, REASONING_LEVELS, type ModelInfo } from "../..
 import { ApiError } from "../provider";
 import { cosClient, CoSError, type CoSClient } from "./client";
 import { cosDirectories, locate } from "./locate";
-import { PROTOCOL, TEXT_CAP, TEXT_ROUTE, type Event, type Events, type Health, type Input, type Inputs, type MessageText, type Models, type SessionDetail } from "./protocol";
-import { digest, followUpText, openingText } from "./transcript";
+import { ATTACH_ROUTE, PROTOCOL, TEXT_CAP, TEXT_ROUTE, type Event, type Events, type Health, type Input, type Inputs, type MessageText, type Models, type SessionDetail, type Staged } from "./protocol";
+import { digest, followUpMessage, openingMessage } from "./transcript";
 
 export const TRUNCATED_NOTE =
   `*Chat On Steroids returned only the first ${TEXT_CAP.toLocaleString("en-US")} characters of this answer. Update it to a build that returns whole answers.*`;
@@ -16,6 +16,7 @@ const ISSUES: Record<Exclude<CoSStatus, "off" | "connected">, PlanIssue> = {
   actions_off: { code: "cos_actions_off", message: "Turn on Allow actions under Local control API in Chat On Steroids, so Canvas can send messages." },
 };
 const MODELS_UNKNOWN = "Chat On Steroids hasn’t read your ChatGPT models yet. Open its model picker once, then refresh.";
+const TEXT_ONLY = "This Chat On Steroids build sends text only. Update it to send images, or choose a model that sees images.";
 
 export const cosIssue = (error: unknown): PlanIssue =>
   error instanceof ApiError ? { code: error.code, message: error.message } : ISSUES.unreachable;
@@ -54,14 +55,17 @@ export function createCoSBridge({
   let enabled = false;
   let status: CoSStatus = "off";
   let fullText = false;
+  // This CoS build stages images for a message.
+  let images = false;
   let link: Link | undefined;
-  let catalog: { until: number; models: ModelInfo[] } | undefined;
+  let catalog: { until: number; images: boolean; models: ModelInfo[] } | undefined;
 
   function state(): CoSState {
     return {
       enabled,
       status,
       ...(fullText && status === "connected" ? { fullText } : {}),
+      ...(images && status === "connected" ? { images } : {}),
       ...(status !== "off" && status !== "connected" ? { issue: ISSUES[status] } : {}),
     };
   }
@@ -86,6 +90,7 @@ export function createCoSBridge({
     }
     if (health.protocol !== PROTOCOL) failed("protocol");
     fullText = Array.isArray(health.routes) && health.routes.includes(TEXT_ROUTE);
+    images = Array.isArray(health.actions?.routes) && health.actions.routes.includes(ATTACH_ROUTE);
     link = { client, health };
     status = health.actions?.enabled ? "connected" : "actions_off";
     return link;
@@ -124,11 +129,12 @@ export function createCoSBridge({
     link = undefined;
     catalog = undefined;
     fullText = false;
+    images = false;
   }
 
   async function models(signal?: AbortSignal): Promise<ModelInfo[]> {
     if (!enabled) return [];
-    if (catalog && catalog.until > Date.now()) return catalog.models;
+    if (catalog && catalog.until > Date.now() && catalog.images === images) return catalog.models;
     const listed = await withClient(client => client.get<Models>("/v1/models", signal), signal);
     if (listed.state !== "ready" || !Array.isArray(listed.models) || !listed.models.length)
       throw new ApiError(409, "cos_models_unknown", MODELS_UNKNOWN);
@@ -142,13 +148,13 @@ export function createCoSBridge({
         providerName: COS_NAME,
         id,
         label: typeof label === "string" && label.trim() ? label.trim().slice(0, 80) : id,
-        description: "ChatGPT in Chat On Steroids · text only",
-        vision: false,
+        description: images ? "ChatGPT in Chat On Steroids" : "ChatGPT in Chat On Steroids · text only",
+        vision: images,
         efforts: levels,
         defaultEffort: levels.includes("medium") ? "medium" : levels[0],
       } satisfies ModelInfo];
     });
-    catalog = { until: Date.now() + 30_000, models: result };
+    catalog = { until: Date.now() + 30_000, images, models: result };
     return result;
   }
 
@@ -168,6 +174,11 @@ export function createCoSBridge({
       case "no_chat":
       case "session_not_found":
       case "session_not_controllable": return new ApiError(409, "cos_not_sent", "Chat On Steroids couldn’t send this message into its chat. Retry to send it again.");
+      case "attachment_missing": return new ApiError(409, "cos_not_sent", "Chat On Steroids lost an image before sending this message. Retry to send it again.");
+      case "unsupported_attachment":
+      case "attachment_too_large":
+      case "body_too_large": return new ApiError(413, "attachment_limit", "Chat On Steroids refused an image: it takes PNG, JPEG, WebP and GIF images up to 12 MB.");
+      case "attachment_storage_full": return new ApiError(503, "cos_unavailable", "Chat On Steroids’ attachment storage is full. Let its pending messages finish, then retry.");
       case "queue_full":
       case "shutting_down": return new ApiError(503, "cos_unavailable", "Chat On Steroids can’t take a message right now. Wait a moment, then retry.");
       default: return error.status === 429 || error.code === "busy"
@@ -326,7 +337,12 @@ export function createCoSBridge({
         } else {
           const target = await continuation(client, parent, messages, signal);
           if (target) ({ sessionId, from } = target);
-          const text = target ? followUpText(messages) : openingText(messages);
+          const { text, images: uploads } = target ? followUpMessage(messages) : openingMessage(messages);
+          if (uploads.length && !images) throw new ApiError(400, "image_unsupported", TEXT_ONLY);
+          // Staged one at a time, each within CoS's body limit, then named on the send.
+          const attachmentIds: string[] = [];
+          for (const upload of uploads)
+            attachmentIds.push((await client.post<Staged>("/v1/attachments", upload, signal)).attachment.id);
           try {
             await client.post("/v1/inputs", {
               id: inputId,
@@ -334,6 +350,7 @@ export function createCoSBridge({
               text,
               model,
               reasoningEffort: effort,
+              ...(attachmentIds.length ? { attachmentIds } : {}),
             }, signal);
           } catch (error) {
             // A new chat named by this id already got it: wait for its answer.

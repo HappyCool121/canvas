@@ -436,7 +436,8 @@ export function createApp({
     res.once("close", disconnected);
     try {
       const info = plan ? await plan.model(profileId, model, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]))
-        : steroids ? { label: `${model} through ${COS_NAME}`, providerName: COS_NAME, vision: false }
+        // Whether this CoS build takes images is the bridge's to say, at send time.
+        : steroids ? { label: `${model} through ${COS_NAME}`, providerName: COS_NAME, vision: true }
         : modelInfo(preset!, model);
       if (!info.vision && messages.some((m: ChatMessage) => m.images || m.attachmentIds))
         throw new ApiError(400, "image_unsupported", `${info.label} can’t read images. Choose a model that sees images.`);

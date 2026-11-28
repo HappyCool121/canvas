@@ -8,7 +8,8 @@ import path from "node:path";
 import { createApp } from "../server/app";
 import { createCoSBridge, TRUNCATED_NOTE } from "../server/cos";
 import { cosDirectories, locate } from "../server/cos/locate";
-import { digest, followUpText, openingText, OPENING_NOTE } from "../server/cos/transcript";
+import { createHash } from "node:crypto";
+import { digest, followUpMessage, openingMessage, OPENING_NOTE } from "../server/cos/transcript";
 import { MAX_TEXT } from "../server/cos/protocol";
 import { ApiError } from "../server/provider";
 import type { ChatMessage, ProvidersState } from "../shared/types";
@@ -16,6 +17,12 @@ import { fakeCoS, type FakeCoS } from "./cos-fixture";
 
 const user = (content: string): ChatMessage => ({ role: "user", content });
 const assistant = (content: string): ChatMessage => ({ role: "assistant", content });
+const PNG = "data:image/png;base64,iVBORw0KGgo=";
+const JPEG = "data:image/jpeg;base64,/9j/4AAQ";
+const seeing = (content: string, ...images: string[]): ChatMessage => ({ role: "user", content, images });
+const openingText = (messages: ChatMessage[]) => openingMessage(messages).text;
+const followUpText = (messages: ChatMessage[]) => followUpMessage(messages).text;
+const staging = (cos: FakeCoS) => cos.requests.filter(r => r.method === "POST" && r.path === "/v1/attachments").map(r => r.body!);
 const uuid = () => crypto.randomUUID();
 const bridgeFor = (cos: FakeCoS, extra: Partial<Parameters<typeof createCoSBridge>[0]> = {}) =>
   createCoSBridge({ directories: [cos.directory], pollMs: 10, streamMs: 2_000, ...extra });
@@ -63,8 +70,40 @@ test("a new chat gets the prompt as written or the folded branch, within CoS's m
   assert.equal(followUpText([user("a"), assistant("b"), user(" c ")]), "c");
   assert.throws(() => openingText([user("x"), assistant("y"), user("z".repeat(MAX_TEXT))]), (e: ApiError) => e.code === "cos_too_long" && /Summarize it/.test(e.message));
   assert.throws(() => followUpText([user("z".repeat(MAX_TEXT + 1))]), (e: ApiError) => e.code === "cos_too_long");
-  assert.equal(digest([user("a"), assistant("b")]), digest([{ ...user("a"), images: ["x"] }, assistant("b")]));
   assert.notEqual(digest([user("a"), assistant("b")]), digest([user("b"), assistant("a")]));
+});
+
+test("a text-only path keeps the digest earlier answers saved, and images change it", () => {
+  const before = (messages: ChatMessage[]) => createHash("sha256").update(JSON.stringify(messages.map(m => [m.role, m.content]))).digest("hex");
+  const path = [user("a"), assistant("b")];
+  assert.equal(digest(path), before(path));
+  assert.equal(digest([{ ...user("a"), images: [] }, assistant("b")]), before(path));
+  assert.notEqual(digest([seeing("a", PNG), assistant("b")]), digest(path));
+  assert.notEqual(digest([seeing("a", PNG), assistant("b")]), digest([seeing("a", JPEG), assistant("b")]));
+});
+
+test("images go as numbered uploads, named in a folded branch so each belongs to its turn", () => {
+  assert.deepEqual(openingMessage([seeing("What is this?", PNG)]), {
+    text: "What is this?", images: [{ name: "image-1.png", data: "iVBORw0KGgo=" }],
+  });
+  // CoS refuses empty text, so a prompt that is only images names them.
+  assert.equal(openingText([seeing("", PNG, JPEG)]), "[Attached: image-1.png, image-2.jpg]");
+  const folded = openingMessage([seeing("Compare", PNG), assistant("Done"), user("And this one?"), assistant("Which?"), seeing("This", JPEG)]);
+  assert.deepEqual(folded.images.map(image => image.name), ["image-1.png", "image-2.jpg"]);
+  assert.ok(folded.text.includes(`<turn role="user">\nCompare\n\n[Attached: image-1.png]\n</turn>`));
+  assert.ok(folded.text.includes(`<turn role="user">\nAnd this one?\n</turn>`));
+  assert.ok(folded.text.endsWith(`My last message:\n\nThis\n\n[Attached: image-2.jpg]`));
+  // A follow-up carries only its own images; the chat holds the others.
+  assert.deepEqual(followUpMessage([seeing("Compare", PNG), assistant("Done"), seeing("", JPEG)]), {
+    text: "[Attached: image-1.jpg]", images: [{ name: "image-1.jpg", data: "/9j/4AAQ" }],
+  });
+  const many = Array.from({ length: 11 }, () => PNG);
+  assert.equal(followUpMessage([seeing("a", ...many), assistant("b"), seeing("c", ...many)]).images.length, 11);
+  assert.throws(() => openingMessage([seeing("a", ...many), assistant("b"), seeing("c", ...many)]),
+    (e: ApiError) => e.code === "cos_too_many_images" && e.status === 413 && /Summarize it/.test(e.message));
+  assert.throws(() => openingMessage([seeing("a", ...many, ...many)]), (e: ApiError) => e.code === "cos_too_many_images" && /fewer/.test(e.message));
+  const large = `data:image/png;base64,${Buffer.alloc(12 * 1024 * 1024 + 1).toString("base64")}`;
+  assert.throws(() => followUpMessage([seeing("big", large)]), (e: ApiError) => e.code === "attachment_limit");
 });
 
 test("connecting reports why Chat On Steroids can't be used yet", async () => {
@@ -87,7 +126,7 @@ test("connecting reports why Chat On Steroids can't be used yet", async () => {
   await using(async cos => {
     const bridge = bridgeFor(cos);
     await bridge.connect();
-    assert.deepEqual(bridge.state(), { enabled: true, status: "connected", fullText: true });
+    assert.deepEqual(bridge.state(), { enabled: true, status: "connected", fullText: true, images: true });
     // Canvas never sends an Origin, always the listener's own Host and the token.
     const [health] = cos.requests;
     assert.equal(health.path, "/v1/health");
@@ -105,11 +144,57 @@ test("lists the account's models with the thinking levels Canvas can choose", as
     await bridge.connect();
     const models = await bridge.models();
     assert.deepEqual(models.map(m => [m.id, m.label, m.efforts, m.defaultEffort, m.vision]), [
-      ["gpt-6", "GPT-6", ["low", "medium", "high"], "medium", false],
-      ["gpt-6-mini", "GPT-6 Mini", ["none", "low"], "none", false],
+      ["gpt-6", "GPT-6", ["low", "medium", "high"], "medium", true],
+      ["gpt-6-mini", "GPT-6 Mini", ["none", "low"], "none", true],
     ]);
     assert.ok(models.every(m => m.provider === "cos" && m.providerName === "Chat On Steroids"));
   });
+  // A build without the staging route sends text only.
+  await using(async cos => {
+    const bridge = bridgeFor(cos);
+    await bridge.connect();
+    assert.equal(bridge.state().images, undefined);
+    assert.ok((await bridge.models()).every(m => !m.vision && /text only/.test(m.description!)));
+  }, { attachments: false });
+});
+
+test("a new chat uploads every image in its branch, and a follow-up only its own", async () => {
+  await using(async cos => {
+    const bridge = bridgeFor(cos);
+    await bridge.connect();
+    const signal = AbortSignal.timeout(10_000);
+    const first = await bridge.generate({ model: "gpt-6", messages: [seeing("What is this?", PNG)], inputId: uuid(), signal });
+    assert.deepEqual(staging(cos), [{ name: "image-1.png", data: "iVBORw0KGgo=" }]);
+    const [id] = posts(cos)[0].attachmentIds as string[];
+    assert.deepEqual(cos.staged.get(id), { name: "image-1.png", bytes: Buffer.from("iVBORw0KGgo=", "base64") });
+    assert.equal(posts(cos)[0].text, "What is this?");
+
+    // The images are part of what the chat has seen, so the next prompt continues it.
+    const path1 = [seeing("What is this?", PNG), assistant(first.content), seeing("And this?", JPEG)];
+    const second = await bridge.generate({ model: "gpt-6", messages: path1, parent: first.cos, inputId: uuid(), signal });
+    assert.equal(second.cos.sessionId, first.cos.sessionId);
+    assert.equal(staging(cos).length, 2);
+    assert.equal(staging(cos)[1].name, "image-1.jpg");
+    assert.equal((posts(cos)[1].attachmentIds as string[]).length, 1);
+    const third = await bridge.generate({ model: "gpt-6", messages: [...path1, assistant(second.content), user("Thanks")], parent: second.cos, inputId: uuid(), signal });
+    assert.equal(third.cos.sessionId, first.cos.sessionId);
+    assert.equal(posts(cos)[2].attachmentIds, undefined);
+    assert.equal(staging(cos).length, 2);
+
+    // The same words with another image are another path: a new chat gets both images.
+    const other = await bridge.generate({ model: "gpt-6", messages: [seeing("What is this?", JPEG), assistant(first.content), seeing("And this?", JPEG)], parent: first.cos, inputId: uuid(), signal });
+    assert.notEqual(other.cos.sessionId, first.cos.sessionId);
+    assert.deepEqual(staging(cos).slice(2).map(body => body.name), ["image-1.jpg", "image-2.jpg"]);
+    assert.equal((posts(cos)[3].attachmentIds as string[]).length, 2);
+  });
+  await using(async cos => {
+    const bridge = bridgeFor(cos);
+    await bridge.connect();
+    await rejects(bridge.generate({ model: "gpt-6", messages: [seeing("Look", PNG)], inputId: uuid(), signal: AbortSignal.timeout(5_000) }), "image_unsupported");
+    assert.equal(posts(cos).length, 0);
+    // Text still goes, and CoS never sees a field it doesn't know.
+    assert.equal((await bridge.generate({ model: "gpt-6", messages: [user("Hi")], inputId: uuid(), signal: AbortSignal.timeout(10_000) })).content, "Answer to: Hi");
+  }, { attachments: false });
 });
 
 test("a follow-up continues the same chat, while a side branch or changed context opens a new one", async () => {
@@ -260,8 +345,9 @@ test("the API connects Chat On Steroids, lists its models, answers through it an
       const odd = await chat({ inputId: uuid(), cos: { sessionId: "../x", digest: "nope" } });
       assert.equal((await odd.json()).content, "Answer to: Hello");
       assert.ok(cos.requests.every(r => !r.path.includes("..")));
-      const image = await chat({ inputId: uuid(), messages: [{ role: "user", content: "Look", images: ["data:image/png;base64,iVBORw0KGgo="] }] });
-      assert.equal((await image.json()).error.code, "image_unsupported");
+      const image = await chat({ inputId: uuid(), messages: [seeing("Look", PNG)] });
+      assert.equal((await image.json()).content, "Answer to: Look");
+      assert.equal(cos.staged.size, 1);
       const answered = await chat({ inputId: uuid() });
       assert.equal(answered.status, 200);
       const completion = await answered.json();
@@ -285,6 +371,25 @@ test("the API connects Chat On Steroids, lists its models, answers through it an
       await rm(dataDir, { recursive: true, force: true });
     }
   });
+});
+
+test("the API refuses images for a Chat On Steroids build that sends text only", async () => {
+  await using(async cos => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "canvas-cos-text-"));
+    const app = await start(cos, dataDir);
+    try {
+      await app.request("/api/providers/cos", "POST", {});
+      const response = await app.request("/api/chat", "POST", {
+        canvasId: "canvas-1", requestId: "answer-1", provider: "cos", model: "gpt-6", messages: [seeing("Look", PNG)], inputId: uuid(),
+      });
+      assert.equal(response.status, 400);
+      assert.equal((await response.json()).error.code, "image_unsupported");
+      assert.equal(posts(cos).length, 0);
+    } finally {
+      await app.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  }, { attachments: false });
 });
 
 test("disconnecting stops an answer Chat On Steroids is still writing", async () => {

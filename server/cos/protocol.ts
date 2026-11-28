@@ -9,6 +9,11 @@ export const TEXT_ROUTE = "/v1/sessions/{id}/messages/{messageId}/text";
 export const MAX_TEXT = 64_000;
 // Longest text the other read routes return.
 export const TEXT_CAP = 4_000;
+// The action a CoS build offers for staging an image, listed in /v1/health's actions.
+export const ATTACH_ROUTE = "POST /v1/attachments";
+// Images a message may carry, and the largest one CoS stages.
+export const MAX_IMAGES = 20;
+export const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 
 export type Health = {
   ok: true;
@@ -70,6 +75,9 @@ export type Input = {
 };
 
 export type Inputs = { inputs: Input[]; total: number };
+
+// An image staged by ATTACH_ROUTE, named by `attachmentIds` on a send.
+export type Staged = { attachment: { id: string; name: string; size: number; mimeType: string } };
 
 // The whole-answer read, in CoS builds that list TEXT_ROUTE.
 export type MessageText = { messageId: string; turnId: string | null; final: boolean; text: string; chars: number; truncated: boolean };

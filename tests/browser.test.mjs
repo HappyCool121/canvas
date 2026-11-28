@@ -2408,6 +2408,39 @@ test("Chat On Steroids answers through its chats: follow-ups continue a chat, br
   }
 });
 
+test("Chat On Steroids takes attached images and uploads them with the prompt", { timeout: 60_000 }, async () => {
+  const { context, page, errors } = await newPage(browser, "/test/reset?key=none&cos=1");
+  try {
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Connect a provider to send" }).click();
+    const dialog = page.getByRole("dialog", { name: "Connect a provider." });
+    const card = dialog.getByRole("region", { name: "Use ChatGPT through Chat On Steroids" });
+    await card.getByRole("button", { name: "Connect Chat On Steroids" }).click();
+    await card.getByText("Connected", { exact: true }).waitFor();
+    assert.equal(await card.getByText("sends text only").count(), 0);
+    await dialog.getByRole("button", { name: "Close provider settings" }).click();
+    await page.getByRole("button", { name: "Model: GPT-6" }).waitFor();
+
+    const bytes = await screenshotPng(page);
+    await page.locator('input[type="file"]').setInputFiles({ name: "Screenshot.png", mimeType: "image/png", buffer: bytes });
+    await page.locator(".composer-image img").waitFor();
+    assert.equal(await page.getByText("can’t see images").count(), 0);
+    await page.getByRole("textbox", { name: "Your prompt" }).fill("What is this?");
+    await page.getByRole("button", { name: "Send prompt" }).click();
+    await page.locator('[data-role="assistant"][data-status="complete"]').getByText("Answer to: What is this?").waitFor();
+    const [post] = await (await fetch(origin + "/test/cos/posts")).json();
+    assert.equal(post.text, "What is this?");
+    assert.equal(post.attachmentIds.length, 1);
+    const staged = await (await fetch(origin + "/test/cos/staged")).json();
+    assert.equal(staged.length, 1);
+    assert.match(staged[0].name, /^image-1\.(png|jpg)$/);
+    assert.ok(staged[0].size > 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
 test("sidebar renames, files into folders, deletes and imports canvases", { timeout: 90_000 }, async () => {
   const { context, page, errors } = await open();
   try {

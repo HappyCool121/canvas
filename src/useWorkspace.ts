@@ -210,8 +210,8 @@ export function useWorkspace(models: ModelInfo[]) {
       const provider = answer?.provider ?? LEGACY_PROVIDER;
       const model = answer?.model ?? LEGACY_MODEL;
       // Models the catalog doesn't describe may see images; the provider decides.
-      // Chat On Steroids sends text only.
-      const vision = provider !== COS && (provider === CHATGPT_PLAN || (modelList.current.find((m) => m.provider === provider && m.id === model)?.vision ?? true));
+      // Chat On Steroids lists whether its build takes images; a model it no longer lists gets text.
+      const vision = provider === CHATGPT_PLAN || (modelList.current.find((m) => m.provider === provider && m.id === model)?.vision ?? provider !== COS);
       // A summary from "New chat" summarizes messages on the canvas it was copied from.
       const sourceId = answer?.summary?.canvasId;
       const source = sourceId ? data.current.find((c) => c.id === sourceId) : canvas;

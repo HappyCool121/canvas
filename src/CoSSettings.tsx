@@ -38,7 +38,7 @@ export function CoSSettings({ cos, catalogIssue, onChange, onRefreshModels }: {
   return (
     <section className="chatgpt-plan-settings cos-settings" aria-labelledby="cos-title">
       <h3 id="cos-title">Use ChatGPT through {COS_NAME}</h3>
-      <p>Send branches to ChatGPT chats in the {COS_NAME} desktop app. Text only: Canvas shows each chat’s final answer.</p>
+      <p>Send branches to ChatGPT chats in the {COS_NAME} desktop app, with their images as uploads. Canvas shows each chat’s final answer.</p>
       {!connected && <ol className="cos-steps">
         <li>Open {COS_NAME}, then Settings → General → For developers.</li>
         <li>Turn on Local control API and Allow actions.</li>
@@ -49,6 +49,9 @@ export function CoSSettings({ cos, catalogIssue, onChange, onRefreshModels }: {
       </p>}
       {connected && !cos.fullText && <p className="cos-note">
         This {COS_NAME} build returns only the first 4,000 characters of each answer.
+      </p>}
+      {connected && !cos.images && <p className="cos-note">
+        This {COS_NAME} build sends text only: images in a branch become notes. Update it to send images.
       </p>}
       {(error || issue) && <p className="form-error" role="alert">{error || issue?.message}</p>}
       <p className="cos-note">

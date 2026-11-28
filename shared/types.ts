@@ -111,6 +111,8 @@ export type CoSState = {
   status: CoSStatus;
   // This Chat On Steroids build returns whole answers, not just their first 4,000 characters.
   fullText?: boolean;
+  // This Chat On Steroids build uploads images with a message.
+  images?: boolean;
   issue?: PlanIssue;
 };
 // Never includes a key.
