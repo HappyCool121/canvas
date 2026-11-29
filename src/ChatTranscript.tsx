@@ -95,23 +95,41 @@ export function ChatTranscript({ canvas, canEdit, generating, onSelect, onEdit, 
 }) {
   const messages = chatMessages(canvas);
   const scroller = useRef<HTMLDivElement>(null);
+  const column = useRef<HTMLDivElement>(null);
+  // Whether the view is at the newest turn. Scrolling up lets go of it, so the
+  // chat never pulls the reader back down.
+  const pinned = useRef(true);
   const tail = messages.at(-1);
   const signature = `${messages.length}:${tail?.id}:${tail?.status}`;
-  // Follow the conversation as turns arrive, as a chat does.
-  useLayoutEffect(() => {
-    const element = scroller.current;
-    if (element) element.scrollTop = element.scrollHeight;
-  }, [signature]);
   useEffect(() => {
     const element = scroller.current;
     if (!element) return;
-    // Late layout (images, math, websites) keeps the newest turn in view.
-    const timer = setTimeout(() => element.scrollTo({ top: element.scrollHeight, behavior: "smooth" }), 250);
-    return () => clearTimeout(timer);
-  }, [signature]);
+    const onScroll = () => { pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80; };
+    element.addEventListener("scroll", onScroll, { passive: true });
+    return () => element.removeEventListener("scroll", onScroll);
+  }, []);
+  // A new last turn (a prompt sent, or another turn selected) shows at the
+  // bottom, as a chat does. An answer finishing follows only while pinned.
+  const tailId = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (tail?.id !== tailId.current) pinned.current = true;
+    tailId.current = tail?.id;
+    if (element && pinned.current) element.scrollTop = element.scrollHeight;
+  }, [signature, tail?.id]);
+  // Late layout (images, math, websites) keeps the newest turn in view while pinned.
+  useEffect(() => {
+    const element = scroller.current;
+    if (!element || !column.current) return;
+    const observer = new ResizeObserver(() => {
+      if (pinned.current) element.scrollTop = element.scrollHeight;
+    });
+    observer.observe(column.current);
+    return () => observer.disconnect();
+  }, []);
   return (
-    <div className="chat-transcript" ref={scroller} aria-label="Selected branch as a chat">
-      <div className="chat-column">
+    <div className="chat-transcript" data-scroll-root ref={scroller} aria-label="Selected branch as a chat">
+      <div className="chat-column" ref={column}>
         {messages.map((message) => (
           <Turn
             key={message.id}

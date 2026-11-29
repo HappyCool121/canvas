@@ -1,6 +1,6 @@
-import { useRef, useState, type DragEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import {
-  ArrowLeft, ChevronRight, Download, FilePlus2, FileUp, Folder, FolderInput, FolderOpen, FolderPlus,
+  ArrowLeft, Check, ChevronRight, CircleAlert, Download, FilePlus2, FileUp, Folder, FolderInput, FolderOpen, FolderPlus,
   GitBranch, LoaderCircle, MoreHorizontal, PanelLeftClose, Pencil, Plus, Trash2,
 } from "lucide-react";
 import { CHATGPT_USAGE_URL } from "../shared/models";
@@ -8,6 +8,28 @@ import { canvasUsage } from "../shared/usage";
 import type { Canvas } from "../shared/types";
 import type { Folders } from "../shared/folders";
 import { MenuItem, Popover, useMenu } from "./Menu";
+
+const SAVING_HOLD_MS = 500;
+// Whether to show "Saving…". It stays through a run of saves, such as typing,
+// and turns to "Saved locally" once: after the last save is acknowledged and
+// no other has started for a moment. A failure shows at once, and so does
+// another canvas's own state.
+function useSteadySaving(saving: boolean, failed: boolean, canvasId: string) {
+  const [previous, setPrevious] = useState({ saving, canvasId });
+  // The canvas whose finished save still shows "Saving…".
+  const [hold, setHold] = useState<string>();
+  // Decided while rendering, so no frame shows "Saved locally" in between.
+  if (previous.saving !== saving || previous.canvasId !== canvasId) {
+    setPrevious({ saving, canvasId });
+    setHold(previous.canvasId === canvasId && previous.saving && !saving && !failed ? canvasId : undefined);
+  }
+  useEffect(() => {
+    if (!hold) return;
+    const timer = setTimeout(() => setHold(undefined), SAVING_HOLD_MS);
+    return () => clearTimeout(timer);
+  }, [hold, previous]);
+  return saving || (!failed && hold === canvasId);
+}
 
 export function CanvasMark({ small = false }: { small?: boolean }) {
   return (
@@ -123,11 +145,13 @@ function CanvasRow({ summary, active, folders, folderId, onSelect, onRename, onM
 }
 
 // A collapsible folder heading that accepts dropped canvases and has a rename/delete menu.
-function FolderGroup({ id, name, count, collapsed, onToggle, onDrop, onRename, onDelete, startRenaming = false, children }: {
+function FolderGroup({ id, name, count, collapsed, target = false, onToggle, onDrop, onRename, onDelete, startRenaming = false, children }: {
   id: string;
   name: string;
   count: number;
   collapsed: boolean;
+  // New canvases go into this folder.
+  target?: boolean;
   onToggle: () => void;
   onDrop?: (canvasId: string) => void;
   onRename?: (name: string) => void;
@@ -148,14 +172,15 @@ function FolderGroup({ id, name, count, collapsed, onToggle, onDrop, onRename, o
   const Icon = collapsed ? Folder : FolderOpen;
   return (
     <div className="folder" role="group" aria-label={name} data-folder-id={id}>
-      <div className={`folder-row ${over ? "drop-target" : ""} ${menu.open ? "menu-open" : ""}`} {...drop}>
+      <div className={`folder-row ${over ? "drop-target" : ""} ${menu.open ? "menu-open" : ""} ${target ? "target" : ""}`} {...drop}>
         {renaming && onRename ? <>
           <ChevronRight size={13} className={`folder-chevron ${collapsed ? "" : "open"}`} />
           <Icon size={15} />
           <InlineName value={name} label="Folder name" maxLength={60}
             onSubmit={next => { setRenaming(false); onRename(next); }} onCancel={() => setRenaming(false)} />
         </> : (
-          <button className="folder-toggle" aria-expanded={!collapsed} onClick={onToggle}>
+          <button className="folder-toggle" aria-expanded={!collapsed} aria-current={target ? "true" : undefined}
+            title={target ? "New canvases go here" : undefined} onClick={onToggle}>
             <ChevronRight size={13} className={`folder-chevron ${collapsed ? "" : "open"}`} />
             <Icon size={15} />
             <span>{name}</span>
@@ -210,8 +235,9 @@ export function Sidebar({
   activeId: string;
   collapsed: boolean;
   onCollapse: () => void;
-  onCreate: () => void;
-  onImport: (file: File) => Promise<void>;
+  // The folder for the new canvas; null is Your space.
+  onCreate: (folderId: string | null) => void;
+  onImport: (file: File, folderId: string | null) => Promise<void>;
   onSelect: (id: string) => void;
   onExport: (id: string) => Promise<void>;
   onRename: (id: string, title: string) => void;
@@ -244,11 +270,12 @@ export function Sidebar({
       const file = input.files?.[0];
       if (!file) return;
       setImporting(true);
-      try { await onImport(file); } finally { setImporting(false); }
+      try { await onImport(file, targetFolder); } finally { setImporting(false); }
     };
     input.click();
   };
   const active = canvases.find((canvas) => canvas.id === activeId)!;
+  const showSaving = useSteadySaving(Boolean(saveState?.saving), Boolean(saveState?.error), activeId);
   const usage = canvasUsage(active);
   const usd = (amount: number) => amount === 0 ? "$0.00" : amount < 0.000001
     ? "<$0.000001"
@@ -256,10 +283,17 @@ export function Sidebar({
   const sorted = [...canvases].sort((a, b) => b.createdAt - a.createdAt);
   const known = new Set(folders.folders.map(f => f.id));
   const folderOf = (id: string) => known.has(folders.placement[id]) ? folders.placement[id] : undefined;
+  // Where new canvases go: the folder last clicked or the open canvas's folder,
+  // whichever came last; null is Your space.
+  const activeFolder = folderOf(activeId) ?? null;
+  const [target, setTarget] = useState<string | null>(activeFolder);
+  useEffect(() => setTarget(activeFolder), [activeId, activeFolder]);
+  const targetFolder = target && known.has(target) ? target : null;
+  const targetName = folders.folders.find((folder) => folder.id === targetFolder)?.name;
   const row = (c: Canvas) => (
     <CanvasRow key={c.id} active={activeId === c.id} folders={folders.folders} folderId={folderOf(c.id)}
       summary={{ id: c.id, title: c.title, count: c.messages.length, pending: c.messages.some((m) => m.status === "pending") }}
-      onSelect={() => onSelect(c.id)} onRename={title => onRename(c.id, title)}
+      onSelect={() => { setTarget(folderOf(c.id) ?? null); onSelect(c.id); }} onRename={title => onRename(c.id, title)}
       onMove={folder => onMoveCanvas(c.id, folder)} onDelete={() => onDelete(c.id)} />
   );
   return (
@@ -289,24 +323,31 @@ export function Sidebar({
           {importing ? <LoaderCircle className="spin" size={17} /> : <Plus size={17} />} {importing ? "Importing…" : "New canvas"}
         </button>
         {createMenu.open && <Popover anchor={createMenu.anchor} onClose={createMenu.close} label="New canvas" className="wide">
-          <MenuItem icon={<FilePlus2 size={15} />} onSelect={() => { createMenu.close(); onCreate(); }} hint="Start from an empty map">Blank canvas</MenuItem>
-          <MenuItem icon={<FileUp size={15} />} onSelect={() => { createMenu.close(); chooseImport(); }} hint="Open a Canvas JSON export">Import canvas JSON…</MenuItem>
+          <MenuItem icon={<FilePlus2 size={15} />} onSelect={() => { createMenu.close(); onCreate(targetFolder); }} hint={targetName ? `In ${targetName}` : "Start from an empty map"}>Blank canvas</MenuItem>
+          <MenuItem icon={<FileUp size={15} />} onSelect={() => { createMenu.close(); chooseImport(); }} hint={targetName ? `Into ${targetName}` : "Open a Canvas JSON export"}>Import canvas JSON…</MenuItem>
         </Popover>}
         <nav className="canvas-list" aria-label="Saved canvases">
           <div
-            className={`sidebar-section ${overRoot ? "drop-target" : ""}`}
+            className={`sidebar-section ${overRoot ? "drop-target" : ""} ${folders.folders.length && !targetFolder ? "target" : ""}`}
             onDragOver={event => { if (event.dataTransfer.types.includes(DRAG_TYPE)) { event.preventDefault(); setOverRoot(true); } }}
             onDragLeave={() => setOverRoot(false)}
             onDrop={event => { event.preventDefault(); setOverRoot(false); const id = event.dataTransfer.getData(DRAG_TYPE); if (id) onMoveCanvas(id, null); }}
           >
-            <span>YOUR SPACE</span>
+            <button type="button" className="space-target" aria-current={folders.folders.length && !targetFolder ? "true" : undefined}
+              title="New canvases go to Your space" onClick={() => setTarget(null)}>YOUR SPACE</button>
             <span>{canvases.length.toString().padStart(2, "0")}</span>
           </div>
           {folders.folders.map(folder => {
             const items = sorted.filter(c => folderOf(c.id) === folder.id);
             return (
               <FolderGroup key={folder.id} id={folder.id} name={folder.name} count={items.length}
-                collapsed={folders.collapsed.includes(folder.id)} onToggle={() => onToggleFolder(folder.id)}
+                collapsed={folders.collapsed.includes(folder.id)} target={targetFolder === folder.id}
+                onToggle={() => {
+                  // The first click picks the folder (opening it); the next ones open and close it.
+                  if (targetFolder === folder.id) return onToggleFolder(folder.id);
+                  setTarget(folder.id);
+                  if (folders.collapsed.includes(folder.id)) onToggleFolder(folder.id);
+                }}
                 onDrop={id => onMoveCanvas(id, folder.id)} onRename={name => onRenameFolder(folder.id, name)}
                 onDelete={() => onDeleteFolder(folder.id)} startRenaming={newFolder === folder.id}>
                 {items.length ? items.map(row) : <p className="folder-empty">Drag canvases here</p>}
@@ -348,9 +389,12 @@ export function Sidebar({
           </button>
           {exportError && <p className="export-error" role="alert">{exportError}</p>}
           <div className="sidebar-save">
-            <div className="save-status" role="status">
-              {saveState?.saving && <LoaderCircle className="spin" size={13} />}
-              {saveState?.saving ? "Saving…" : saveState?.error ? "Not saved" : "Saved locally"}
+            {/* data-state is the true state at once; the label holds "Saving…" while typing. */}
+            <div className="save-status" role="status" data-state={saveState?.saving ? "saving" : saveState?.error ? "error" : "saved"}>
+              <span className="save-icon" aria-hidden="true">
+                {showSaving ? <LoaderCircle className="spin" size={13} /> : saveState?.error ? <CircleAlert size={13} /> : <Check size={13} />}
+              </span>
+              {showSaving ? "Saving…" : saveState?.error ? "Not saved" : "Saved locally"}
             </div>
             {saveState?.error && (
               <>

@@ -1,7 +1,7 @@
 import { AttachmentLimitError, checkImageBudget, MAX_IMAGE_BYTES, MAX_TEXT_FILE_BYTES, MAX_TEXT_FILES, remapAssets, TEXT_MIME } from "../shared/attachments";
 import { countLines, decodeText, withFiles } from "../shared/files";
 import { COLORS_KEY, FOLDERS_KEY, MAX_SAVED_COLORS, parseColors, parseFolders, type Folders } from "../shared/folders";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   addTurn,
   newCanvas,
@@ -86,6 +86,8 @@ export function useWorkspace(models: ModelInfo[]) {
   const saveSequence = useRef(0);
   const latestSave = useRef(new Map<string, number>());
   const imageUrls = useRef(new Map<string, Promise<string | undefined>>());
+  // The same URLs once loaded, so a component can show one without waiting.
+  const loadedUrls = useRef(new Map<string, string>());
 
   useEffect(() => {
     const repo = createRepository();
@@ -177,12 +179,20 @@ export function useWorkspace(models: ModelInfo[]) {
     if (!url) {
       url = repository
         .current!.getImage(id, previewRequests.current.signal)
-        .then((blob) => (blob ? URL.createObjectURL(blob) : undefined));
+        .then((blob) => {
+          const value = blob ? URL.createObjectURL(blob) : undefined;
+          if (value && imageUrls.current.get(id) === url) loadedUrls.current.set(id, value);
+          return value;
+        });
       url.catch(() => imageUrls.current.delete(id));
       imageUrls.current.set(id, url);
     }
     return url;
   }, []);
+  const imageLoader = useMemo(
+    () => Object.assign((id: string) => loadImage(id), { peek: (id: string) => loadedUrls.current.get(id) }),
+    [loadImage],
+  );
 
   const assetIds = (images: ImageRef[] = []) =>
     images.flatMap((image) => {
@@ -206,6 +216,7 @@ export function useWorkspace(models: ModelInfo[]) {
         ?.then((u) => u && URL.revokeObjectURL(u))
         .catch(() => {});
       imageUrls.current.delete(id);
+      loadedUrls.current.delete(id);
       void repository.current!.deleteImage(id).catch(() => {});
     }
   }
@@ -487,9 +498,11 @@ export function useWorkspace(models: ModelInfo[]) {
         setPreferenceError("Could not remember which canvas to reopen.");
     });
   }
-  function createCanvas() {
+  // `folderId`: the folder it starts in; none is Your space.
+  function createCanvas(folderId?: string | null) {
     const canvas = newCanvas();
     void commit(canvas);
+    if (folderId) moveCanvas(canvas.id, folderId);
     selectCanvas(canvas.id);
   }
   // Leaving edit mode discards the pre-filled edit, never the original prompt.
@@ -822,13 +835,14 @@ export function useWorkspace(models: ModelInfo[]) {
     setPreference(COLORS_KEY, JSON.stringify([color, ...colors.filter((c) => c !== color)].slice(0, MAX_SAVED_COLORS)));
   }
   // Opens a Canvas JSON export as a new canvas.
-  async function importFile(file: File) {
+  async function importFile(file: File, folderId?: string | null) {
     setNotice("");
     try {
       const { canvas, entries } = await readExport(file);
       const { id, assets } = await repository.current!.importExport(canvas, entries);
       const imported = recoverCanvas({ ...remapAssets(canvas, assets), id });
       if (!(await commit(imported))) throw new Error("The imported canvas couldn’t be saved. Free disk space or check Canvas folder permissions.");
+      if (folderId) moveCanvas(id, folderId);
       selectCanvas(id);
     } catch (error) {
       setNotice((error as Error).message);
@@ -945,7 +959,7 @@ export function useWorkspace(models: ModelInfo[]) {
     exportCanvas,
     removeDraftImage,
     removeDraftFile,
-    loadImage,
+    loadImage: imageLoader,
     retrySave,
     dismissNotice: () => setNotice(""),
   };

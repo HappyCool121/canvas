@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { ApiError } from "../provider";
+import { isPrivate, writePrivate } from "../private-file";
 import { defaultDataDir } from "../workspace";
 
 export type PlanTokens = {
@@ -34,32 +35,10 @@ export function openPlanStore(directory = defaultDataDir(process.platform, {}) +
   const file = path.join(directory, "accounts.json");
   const lockFile = path.join(directory, "lock.sqlite");
   const privatePath = (filename: string, directory = false) => {
-    const stat = lstatSync(filename);
-    if ((directory ? !stat.isDirectory() : !stat.isFile()) ||
-      (process.platform !== "win32" && (stat.uid !== process.getuid?.() || (stat.mode & 0o077))))
-      throw storeError();
+    if (!isPrivate(filename, directory)) throw storeError();
   };
   function write(value: Stored) {
-    const temp = path.join(directory, `.${randomUUID()}.tmp`);
-    try {
-      const fd = openSync(temp, "wx", 0o600);
-      try {
-        writeFileSync(fd, JSON.stringify(value));
-        fsyncSync(fd);
-      } finally { closeSync(fd); }
-      renameSync(temp, file);
-      // Persist the rename where directory fsync is supported.
-      if (process.platform !== "win32") {
-        try {
-          const parent = openSync(directory, "r");
-          try { fsyncSync(parent); } finally { closeSync(parent); }
-        } catch { /* The atomic replacement has already committed. */ }
-      }
-    } catch {
-      throw storeError();
-    } finally {
-      try { rmSync(temp, { force: true }); } catch { /* Private temporary file. */ }
-    }
+    try { writePrivate(directory, file, JSON.stringify(value)); } catch { throw storeError(); }
   }
   let value: Stored;
   try {

@@ -1297,6 +1297,17 @@ p {
   gap: 6px;
   font-weight: 650;
 }
+/* One slot for the spinner, tick or alert, so the label never shifts. */
+.save-icon {
+  display: inline-flex;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.save-status[data-state="error"] .save-icon {
+  color: var(--danger);
+}
 .sidebar-save p {
   color: var(--danger);
   margin-top: 5px;
@@ -1496,6 +1507,37 @@ p {
   font-style: italic;
   opacity: 0.75;
 }
+/* An SVG from an answer, drawn as an image. Its box keeps the picture's shape
+   before it loads, so bubbles don't jump. */
+.markdown .svg-figure {
+  display: block;
+  max-width: 100%;
+  max-height: 640px;
+  margin: 8px 0;
+}
+.markdown .svg-figure img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.markdown .svg-code-toggle {
+  display: block;
+  margin: -2px 0 0;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.markdown .svg-code-toggle:hover {
+  color: var(--text);
+}
+.markdown .svg-figure-block > pre {
+  margin-top: 8px;
+}
 
 .primary {
   background: var(--lavender);
@@ -1626,6 +1668,23 @@ p {
 }
 .provider-dialog input::placeholder {
   color: var(--faint);
+}
+.provider-dialog label.remember-key {
+  justify-content: flex-start;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 0;
+  font-weight: 400;
+  color: var(--muted);
+  cursor: pointer;
+}
+.provider-dialog .remember-key input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 .key-note {
   font-size: 11px;
@@ -2036,6 +2095,11 @@ p {
 .folder-toggle { flex: 1; min-width: 0; justify-content: flex-start; gap: 6px; padding: 9px 4px 9px 8px; border-radius: 12px; text-align: left; font-size: 12.5px; font-weight: 550; color: inherit; }
 .folder-toggle > span:first-of-type { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .folder-toggle svg { flex-shrink: 0; }
+/* The folder (or Your space) new canvases go into. */
+.folder-row.target { color: var(--accent); background: rgba(117, 111, 218, 0.07); }
+.folder-row.target:hover { color: var(--accent); }
+.space-target { padding: 0; border: 0; background: none; font: inherit; letter-spacing: inherit; color: inherit; cursor: pointer; }
+.space-target:hover, .sidebar-section.target { color: var(--accent); }
 .folder-chevron { color: var(--faint); transition: transform 0.16s; }
 .folder-chevron.open { transform: rotate(90deg); }
 .folder-count { margin-left: auto; padding-left: 6px; font-size: 10px; font-weight: 500; color: var(--faint); }

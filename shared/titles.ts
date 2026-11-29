@@ -1,7 +1,8 @@
 import type { Message } from "./types";
+import { hasSvg, withoutSvgs } from "./svg";
 
 export function plainTitle(text: string) {
-  return text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+  return withoutSvgs(text).replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     .replace(/<[^>]*>/g, "").replace(/[#*_`>|~[\]]/g, "")
     .replace(/\s+/g, " ").trim();
@@ -21,6 +22,7 @@ export function messageTitle(message: Message): string {
   }
   const text = plainTitle(heading || message.content);
   if (text) return text.length > 80 ? `${text.slice(0, 79).trimEnd()}…` : text;
+  if (hasSvg(message.content)) return "SVG image";
   if (message.files?.length) return message.files.length === 1 ? message.files[0].name : `${message.files.length} files`;
   if (message.role === "assistant" && message.images?.length) return message.images.length === 1 ? "Generated image" : `${message.images.length} generated images`;
   if (message.images?.some((i) => i.pdf)) return "PDF attachment";

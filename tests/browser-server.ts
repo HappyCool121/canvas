@@ -9,6 +9,7 @@ import { createCoSBridge } from "../server/cos";
 import { completed, events, planFixture } from "./plan-fixture";
 import { fakeCoS, type FakeCoS } from "./cos-fixture";
 import type { EnvConnection } from "../server/config";
+import { openKeyStore } from "../server/keys";
 import catalog from "../shared/catalog.json" with { type: "json" };
 import { SUMMARY_PROMPT } from "../shared/graph";
 import { TRANSCRIBE_PROMPT } from "../shared/transcripts";
@@ -45,6 +46,21 @@ const markdown = [
   "<script>window.__markdownExecuted = true</script>",
   '<img src=x onerror="window.__markdownExecuted = true">',
 ];
+// An answer with the drawings a user reported, one bare between lines of text
+// and one in a ```svg block, and an SVG that tries to run script.
+const svgAnswer = [
+  "Here is the diagram:",
+  '<svg viewBox="0 0 100 85" width="100%" xmlns="http://www.w3.org/2000/svg"><circle cx="50" cy="56" r="13" fill="#64748b" fill-opacity=".15" stroke="currentColor" /><path d="M42 45 C10 5 90 5 58 45" fill="none" stroke="#3b82f6" stroke-width="2" /><path d="M58 36L58 45L66 41" stroke="#3b82f6" fill="none" stroke-width="2" /><text x="50" y="61" fill="currentColor" font-size="14" text-anchor="middle">a</text></svg>',
+  "The loop returns to a.",
+  "",
+  '<svg viewBox="0 0 10 10" onload="window.__svgExecuted = true"><script>window.__svgExecuted = true</script><rect width="10" height="10" fill="#3b82f6"/></svg>',
+  "",
+  "**Symmetry**",
+  "",
+  "```svg",
+  '<svg viewBox="0 0 320 95" width="100%" xmlns="http://www.w3.org/2000/svg"><rect x="8" y="28" width="92" height="38" rx="6" stroke="currentColor" stroke-opacity=".5" fill="none" /><rect x="220" y="28" width="92" height="38" rx="6" stroke="currentColor" stroke-opacity=".5" fill="none" /><text x="54" y="51" font-size="14" fill="currentColor" text-anchor="middle">(a,b)</text><text x="266" y="51" font-size="14" fill="currentColor" text-anchor="middle">(x,y)</text><path d="M105 36 H214 M208 30 L214 36 L208 42" stroke="#2563eb" fill="none" stroke-width="1.5" /><path d="M214 59 H105 M111 53 L105 59 L111 65" stroke="#16a34a" fill="none" stroke-width="1.5" /><text x="160" y="25" font-size="13" fill="#2563eb" text-anchor="middle">× c</text><text x="160" y="78" font-size="13" fill="#16a34a" text-anchor="middle">× 1/c</text></svg>',
+  "```",
+].join("\n");
 const attempts = new Map<string, number>();
 // Requests to read an attachment, and how many of the next ones fail.
 const transcribing = { calls: 0, fail: 0 };
@@ -119,7 +135,7 @@ const fetcher: typeof fetch = async (_url, init) => {
       { once: true },
     );
   });
-  const reply = last.includes("website-test") ? website :
+  const reply = last.includes("svg-test") ? svgAnswer : last.includes("website-test") ? website :
     markdown.join("\n") +
     "\n\n" +
     last +
@@ -152,11 +168,12 @@ let run = 0;
 // unless reset with ?key=none.
 // ?cos=1 adds a stand-in Chat On Steroids, not yet connected in the app.
 let cos: FakeCoS | undefined;
-const freshApp = (connected = true, withPlan = false, steroids?: FakeCoS) => {
-  run++;
+// `restart` reopens that run's folders, with no .env connection, as a restart would.
+const freshApp = (connected = true, withPlan = false, steroids?: FakeCoS, restart?: number) => {
+  const id = restart ?? ++run;
   let retried = false;
   const chatGPTPlan = withPlan ? createChatGPTPlan({
-    directory: path.join(process.env.CANVAS_DATA_DIR!, `plan-${run}`),
+    directory: path.join(process.env.CANVAS_DATA_DIR!, `plan-${id}`),
     fetcher: planFixture({
       generate(account, body) {
         const last = body.input.at(-1).content;
@@ -175,7 +192,9 @@ const freshApp = (connected = true, withPlan = false, steroids?: FakeCoS) => {
     fetcher, chatGPTPlan,
     ...(steroids ? { cos: createCoSBridge({ directories: [steroids.directory], pollMs: 50, streamMs: 5_000, imageMs: 2_000, settleMs: 50 }) } : {}),
     connections: connected ? [{ id: "deepseek", key: "sk-synthetic-browser-test", baseUrl: "https://api.deepseek.com" } satisfies EnvConnection] : [],
-    dataDir: path.join(process.env.CANVAS_DATA_DIR!, `run-${run}`),
+    dataDir: path.join(process.env.CANVAS_DATA_DIR!, `run-${id}`),
+    // Each run remembers keys in its own folder, never the real key file.
+    keys: openKeyStore(path.join(process.env.CANVAS_DATA_DIR!, `keys-${id}`)),
   });
 };
 let testApp = freshApp();
@@ -188,6 +207,14 @@ app.post("/test/reset", async (req, res) => {
   testApp = freshApp(req.query.key !== "none", req.query.plan === "1", cos);
   fixtures.set(String(run), testApp);
   res.json({ ok: true, run });
+});
+// The same run's server started again: remembered keys reconnect, session keys don't.
+app.post("/test/restart", (req, res) => {
+  const id = Number(req.get("X-Canvas-Test-Run") || run);
+  const restarted = freshApp(false, false, undefined, id);
+  fixtures.set(String(id), restarted);
+  if (id === run) testApp = restarted;
+  res.json({ ok: true, run: id });
 });
 app.get("/test/last-chat", (_req, res) => res.json(lastChat ?? null));
 app.get("/test/transcribe", (_req, res) => res.json(transcribing));

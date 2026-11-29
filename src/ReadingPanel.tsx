@@ -53,7 +53,7 @@ export function ReadingPanel({
       >
         <X size={18} />
       </button>
-      <div className="reading-content" key={message.id} data-view={website ? view : undefined}>
+      <div className="reading-content" data-scroll-root key={message.id} data-view={website ? view : undefined}>
         {website && (
           <div className="reading-tabs" role="tablist" aria-label="Answer view">
             <button role="tab" aria-selected={view === "website"} onClick={() => setView("website")}>Website</button>

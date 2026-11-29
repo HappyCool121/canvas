@@ -125,7 +125,8 @@ export type CoSState = {
 export type ProviderConnection = {
   id: string;
   // "env" for a key from .env, "session" for one entered in the app,
-  // "saved" for a keyless local server remembered between restarts.
+  // "saved" for a key remembered on this computer or a keyless local server,
+  // both reconnected at startup.
   source: "env" | "session" | "saved" | "plan" | "cos";
   baseUrl: string;
 };
@@ -149,4 +150,6 @@ export type ProvidersState = {
   connected: ProviderConnection[];
   // Addresses entered earlier, to fill in the form again.
   savedBaseUrls: Record<string, string>;
+  // Keys entered in the app can be remembered on this computer.
+  keyStore?: boolean;
 };

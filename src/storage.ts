@@ -158,8 +158,11 @@ function createApiRepository() {
     putAttachments(entries: { id: string; blob: Blob }[]) {
       return serial(async () => { for (const entry of entries) await put(entry.id, entry.blob); });
     },
+    // Reads wait for the writes queued before them, so a new upload is found,
+    // but not for later ones, and several run at once: images appear while
+    // typing saves the canvas.
     getImage(id: string, signal?: AbortSignal) {
-      return serial(async () => {
+      return queue.catch(() => {}).then(async () => {
         if (signal?.aborted) return undefined;
         const response = await fetch(`/api/workspace/attachments/${encodeURIComponent(id)}`, { signal });
         if (response.status === 404) return undefined;

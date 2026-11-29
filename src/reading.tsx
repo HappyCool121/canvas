@@ -1,4 +1,4 @@
-import { createContext, useContext } from "react";
+import { createContext, useContext, useState } from "react";
 import type { ImageRef, Message } from "../shared/types";
 import { attachmentNames } from "../shared/transcripts";
 import { Markdown } from "./Markdown";
@@ -28,14 +28,17 @@ export function PendingDots({ message }: { message: Pick<Message, "id" | "summar
 
 // What the model that read a prompt's images wrote for each, collapsed.
 export function Transcripts({ images, generated = false }: { images: ImageRef[]; generated?: boolean }) {
+  // Rendered only while open: a long document's transcripts are a lot of
+  // Markdown and math to lay out for a closed section.
+  const [open, setOpen] = useState(false);
   const read = images.filter((image) => image.transcript);
   if (!read.length) return null;
   const names = attachmentNames(images, generated);
   const by = [...new Set(read.map((image) => image.transcript!.label || image.transcript!.model))].join(", ");
   return (
-    <details className="transcripts">
+    <details className="transcripts" onToggle={(event) => setOpen((event.currentTarget as HTMLDetailsElement).open)}>
       <summary>Transcript · {by}</summary>
-      {images.map((image, index) => image.transcript && (
+      {open && images.map((image, index) => image.transcript && (
         <section key={image.id} aria-label={`Transcript of ${names[index]}`}>
           <h4>{names[index][0].toUpperCase() + names[index].slice(1)}</h4>
           <Markdown content={image.transcript.text} />

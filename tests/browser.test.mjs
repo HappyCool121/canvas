@@ -127,7 +127,8 @@ const CONTROL_ANGLES = [["Bubble color", 112.5], ["Compact bubble", 67.5], ["Exp
 const arcOffset = (degrees) => [60 * Math.cos(degrees * Math.PI / 180) - 24, 24 - 60 * Math.sin(degrees * Math.PI / 180)];
 
 async function savedCanvas(page) {
-  await page.locator(".save-status").filter({ hasText: "Saving" }).waitFor({ state: "hidden" });
+  // data-state is the save's true state; the label holds "Saving…" a moment longer.
+  await page.waitForFunction(() => document.querySelector(".save-status")?.dataset.state !== "saving");
   return page.evaluate(async () => (await (await fetch("/api/workspace")).json()).canvases.sort((a, b) => a.createdAt - b.createdAt));
 }
 
@@ -148,6 +149,10 @@ test("keys entered in the app last for the server session, several providers con
     await dialog.getByRole("button", { name: "Connect DeepSeek" }).click();
     await dialog.getByRole("alert").filter({ hasText: "Enter a valid DeepSeek API key." }).waitFor();
     await dialog.getByLabel("DeepSeek API key").fill(sessionKey);
+    // Remembering is on by default; these keys stay for this session only.
+    const remember = dialog.getByRole("checkbox", { name: "Remember this key on this computer" });
+    assert.equal(await remember.isChecked(), true);
+    await remember.uncheck();
     await dialog.getByRole("button", { name: "Connect DeepSeek" }).click();
     const connectedList = dialog.getByRole("list", { name: "Connected providers" });
     await connectedList.getByText("this session").waitFor();
@@ -165,6 +170,7 @@ test("keys entered in the app last for the server session, several providers con
     await page.getByRole("button", { name: "DeepSeek connected" }).click();
     await dialog.getByLabel("Provider", { exact: true }).selectOption("openai");
     await dialog.getByLabel("OpenAI API key").fill(openaiKey);
+    await remember.uncheck();
     await dialog.getByRole("button", { name: "Connect OpenAI" }).click();
     await connectedList.getByText("OpenAI").waitFor();
     await page.keyboard.press("Escape");
@@ -212,6 +218,59 @@ test("keys entered in the app last for the server session, several providers con
       await connectedList.getByRole("listitem").filter({ hasText: name }).waitFor({ state: "detached" });
     }
     await page.getByRole("button", { name: "Close provider settings" }).click();
+    await page.getByRole("button", { name: "Connect a provider", exact: true }).waitFor();
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("a key remembered in the app reconnects after a restart, so images are still read as text, and Disconnect forgets it", { timeout: 60_000 }, async () => {
+  const rememberedKey = "sk-synthetic-remembered-browser-key";
+  const { context, page, errors } = await newPage(browser, "/test/reset?key=none");
+  // The same run's server starts again, with nothing in .env.
+  const restart = async () => {
+    await page.evaluate(() => fetch("/test/restart", { method: "POST" }));
+    await page.reload();
+  };
+  try {
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Connect a provider to send" }).click();
+    const dialog = page.getByRole("dialog", { name: "Connect a provider." });
+    await dialog.getByLabel("Provider", { exact: true }).selectOption("deepseek");
+    await dialog.getByLabel("DeepSeek API key").fill(rememberedKey);
+    assert.equal(await dialog.getByRole("checkbox", { name: "Remember this key on this computer" }).isChecked(), true);
+    await dialog.getByRole("button", { name: "Connect DeepSeek" }).click();
+    const connectedList = dialog.getByRole("list", { name: "Connected providers" });
+    await connectedList.getByText("remembered").waitFor();
+    await page.screenshot({ path: "output/playwright/provider-remembered.png" });
+    await page.keyboard.press("Escape");
+
+    await restart();
+    await page.getByRole("button", { name: "DeepSeek connected" }).waitFor();
+    // V4 Pro can't see images, so the reconnected DeepSeek Flash reads them.
+    await page.getByRole("button", { name: "Model: DeepSeek Flash" }).click();
+    await page.getByRole("menuitemradio", { name: /DeepSeek V4 Pro/ }).click();
+    const reads = async () => (await (await fetch(origin + "/test/transcribe")).json()).calls;
+    const readsBefore = await reads();
+    await page.locator('input[type="file"]').setInputFiles({ name: "Screenshot.png", mimeType: "image/png", buffer: await screenshotPng(page) });
+    await page.locator(".composer-image img").waitFor();
+    await page.getByText("DeepSeek Flash reads images and pages as text for DeepSeek V4 Pro").waitFor();
+    await send(page, "What is this?", 1);
+    assert.equal(await reads(), readsBefore + 1);
+
+    const stored = await page.evaluate(() => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }));
+    assert.ok(!stored.includes(rememberedKey));
+    assert.ok(!JSON.stringify(await savedCanvas(page)).includes(rememberedKey));
+    for (const route of ["/api/workspace", "/api/providers"])
+      assert.ok(!(await page.evaluate(async (path) => await (await fetch(path)).text(), route)).includes(rememberedKey), route);
+
+    await page.getByRole("button", { name: "DeepSeek connected" }).click();
+    await connectedList.getByRole("listitem").filter({ hasText: "DeepSeek" }).getByText("remembered").waitFor();
+    await connectedList.getByRole("listitem").filter({ hasText: "DeepSeek" }).getByRole("button", { name: "Disconnect" }).click();
+    await connectedList.waitFor({ state: "detached" });
+    await page.getByRole("button", { name: "Close provider settings" }).click();
+    await restart();
     await page.getByRole("button", { name: "Connect a provider", exact: true }).waitFor();
     assert.deepEqual(errors, []);
   } finally {
@@ -2585,6 +2644,9 @@ test("Chat On Steroids gets attached images as text DeepSeek Flash read once: sh
     [saved] = await savedCanvas(page);
     await selectMessage(page, saved.messages[0].id);
     const panel = page.getByRole("complementary", { name: "Full message" });
+    // Closed transcripts aren't rendered until opened.
+    await panel.getByText("Transcript · DeepSeek Flash").waitFor();
+    assert.equal(await panel.getByRole("region", { name: /^Transcript of/ }).count(), 0);
     await panel.getByText("Transcript · DeepSeek Flash").click();
     await panel.getByRole("region", { name: "Transcript of image 2" }).getByText("A small synthetic screenshot.").waitFor();
     await page.screenshot({ path: "output/playwright/cos-transcripts.png" });
@@ -2626,6 +2688,66 @@ test("sidebar renames, files into folders, deletes and imports canvases", { time
     assert.equal(saved.length, 2);
     assert.equal(new Set(saved.map((c) => c.id)).size, 2, "the import is a new canvas");
     assert.ok(saved.every((c) => c.title === "Renamed canvas"));
+
+    // New canvases go into the folder last clicked, or the open canvas's folder.
+    const work = list.getByRole("group", { name: "Work" });
+    const workToggle = work.locator(".folder-toggle");
+    const yourSpace = list.getByRole("button", { name: "YOUR SPACE" });
+    const placement = async () => {
+      await savedCanvas(page);
+      return page.evaluate(async () => {
+        const { canvases, preferences } = await (await fetch("/api/workspace")).json();
+        const folders = JSON.parse(preferences["canvas.folders"]);
+        const work = folders.folders.find((f) => f.name === "Work")?.id;
+        return canvases.sort((a, b) => a.createdAt - b.createdAt).map((c) => folders.placement[c.id] === work && work ? "Work" : "space");
+      });
+    };
+    const blank = async () => {
+      const before = await page.locator(".canvas-open").count();
+      await page.getByRole("button", { name: "New canvas" }).click();
+      await page.getByRole("menuitem", { name: /Blank canvas/ }).click();
+      await page.waitForFunction((count) => document.querySelectorAll(".canvas-open").length === count, before + 1);
+    };
+    // The open canvas is in Work, so the import went there and Work is the target.
+    assert.deepEqual(await placement(), ["Work", "Work"]);
+    assert.equal(await workToggle.getAttribute("aria-current"), "true");
+    await page.getByRole("button", { name: "New canvas" }).click();
+    await page.getByRole("menuitem", { name: /Blank canvas.*In Work/ }).waitFor();
+    await page.keyboard.press("Escape");
+    // Your space takes them back.
+    await yourSpace.click();
+    assert.equal(await yourSpace.getAttribute("aria-current"), "true");
+    assert.equal(await workToggle.getAttribute("aria-current"), null);
+    await blank();
+    assert.deepEqual(await placement(), ["Work", "Work", "space"]);
+    // The first click on a folder picks it and leaves it open; the next ones close and open it.
+    await workToggle.click();
+    assert.equal(await workToggle.getAttribute("aria-current"), "true");
+    assert.equal(await workToggle.getAttribute("aria-expanded"), "true");
+    await blank();
+    assert.deepEqual(await placement(), ["Work", "Work", "space", "Work"]);
+    await workToggle.click();
+    assert.equal(await workToggle.getAttribute("aria-expanded"), "false");
+    // A closed folder is picked and opened by its first click.
+    await yourSpace.click();
+    await workToggle.click();
+    assert.equal(await workToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(await workToggle.getAttribute("aria-current"), "true");
+    // Opening a canvas outside folders makes Your space the target again.
+    await list.locator(".canvas-open").filter({ hasText: "Untitled canvas" }).first().waitFor();
+    const outside = list.locator(":scope > .canvas-item .canvas-open").first();
+    await outside.click();
+    assert.equal(await yourSpace.getAttribute("aria-current"), "true");
+    await blank();
+    assert.deepEqual(await placement(), ["Work", "Work", "space", "Work", "space"]);
+    await page.screenshot({ path: "output/playwright/folder-target.png" });
+    // Remove the canvases added here, keeping the two the test goes on with.
+    for (let i = 0; i < 3; i++) {
+      await list.locator(":scope > .canvas-item, .folder-items > .canvas-item").filter({ hasText: "Untitled canvas" }).first().locator(".row-options").click();
+      await page.getByRole("menuitem", { name: "Delete" }).click();
+      await page.getByRole("menuitem", { name: "Delete permanently" }).click();
+      await page.waitForFunction((count) => document.querySelectorAll(".canvas-open").length === count, 4 - i);
+    }
 
     await options().click();
     await page.getByRole("menuitem", { name: "Delete" }).click();
@@ -2837,6 +2959,119 @@ test("a new chat whose summary can't be written can leave it out and get the bra
     assert.equal(copy.selectedId, top.id);
     await page.waitForTimeout(800);
     await page.screenshot({ path: "output/playwright/summary-left-out-new-chat.png" });
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("an SVG in an answer is drawn as a picture in the bubble, the reader and chat mode, and its scripts never run", { timeout: 60_000 }, async () => {
+  const { context, page, errors } = await open();
+  try {
+    await send(page, "svg-test diagram", 1);
+    const panel = page.locator("#reading-panel");
+    const check = async (scope, where) => {
+      const figures = scope.locator(".svg-figure img");
+      await figures.nth(2).waitFor();
+      assert.equal(await figures.count(), 3, where);
+      for (const figure of await figures.all()) {
+        const { src, loaded, height } = await figure.evaluate(async (img) => {
+          await img.decode().catch(() => {});
+          return { src: img.src, loaded: img.naturalWidth > 0, height: img.getBoundingClientRect().height };
+        });
+        assert.match(src, /^data:image\/svg\+xml;charset=utf-8,/, where);
+        assert.match(decodeURIComponent(src), /^data:image\/svg\+xml;charset=utf-8,<svg[^>]* color="rgb\(/, where);
+        assert.ok(loaded && height > 0, `${where}: the picture draws`);
+      }
+      const text = await scope.textContent();
+      assert.ok(text.includes("Here is the diagram:") && text.includes("The loop returns to a."), where);
+      assert.ok(!text.includes("<svg"), where);
+    };
+    await check(page.locator('.bubble[data-role="assistant"], [data-role="assistant"]').first(), "bubble");
+    await check(panel, "reader");
+    await page.screenshot({ path: "output/playwright/svg-answer.png" });
+    // The drawing from the ```svg block keeps its code a click away.
+    const code = panel.locator(".svg-figure-block pre");
+    assert.equal(await code.count(), 0);
+    await panel.getByRole("button", { name: "Show code" }).click();
+    assert.match(await code.textContent(), /^<svg viewBox="0 0 320 95"/);
+    await code.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: "output/playwright/svg-code.png" });
+    await panel.getByRole("button", { name: "Hide code" }).click();
+    assert.equal(await code.count(), 0);
+    // The first picture fills the line and keeps its shape (100 × 85).
+    const box = await panel.locator(".svg-figure img").first().boundingBox();
+    assert.ok(box.width > 300 && Math.abs(box.width / box.height - 100 / 85) < 0.02);
+    await page.getByRole("button", { name: "Expand to chat" }).click();
+    await check(page.locator(".chat-turn.answer").last(), "chat");
+    // Showing the code in chat mode selects nothing.
+    const turns = await page.locator(".chat-turn").count();
+    await page.locator(".chat-turn.answer").last().getByRole("button", { name: "Show code" }).click();
+    await page.locator(".chat-turn.answer pre").filter({ hasText: 'viewBox="0 0 320 95"' }).waitFor();
+    assert.equal(await page.locator(".chat-turn").count(), turns);
+    await page.screenshot({ path: "output/playwright/svg-chat.png" });
+    assert.equal(await page.evaluate(() => window.__svgExecuted), undefined);
+    assert.ok(!(await page.locator(".composer-dock").textContent()).includes("<svg"));
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("chat mode keeps a first prompt's images while scrolling and never pulls the reader back down", { timeout: 90_000 }, async () => {
+  const { context, page, errors } = await open();
+  try {
+    await page.locator('input[type="file"]').setInputFiles({ name: "scan.pdf", mimeType: "application/pdf", buffer: await scannedPdf(page, 8) });
+    await page.waitForFunction(() => !document.querySelector(".attach-button").disabled);
+    await send(page, "Read these pages", 1);
+    for (let turn = 2; turn <= 5; turn++) await send(page, `Follow-up ${turn}`, turn);
+    await page.getByRole("button", { name: "Expand to chat" }).click();
+    const scroller = page.locator(".chat-transcript");
+    const first = page.locator(".chat-turn.prompt").first();
+    const images = first.locator(".chat-images img");
+    // It opens at the newest turn.
+    await page.waitForFunction(() => { const s = document.querySelector(".chat-transcript"); return s.scrollHeight > s.clientHeight + 1500 && s.scrollHeight - s.scrollTop - s.clientHeight < 80; });
+    await scroller.evaluate((s) => { s.scrollTop = 0; });
+    await page.waitForFunction(() => [...document.querySelectorAll(".chat-turn.prompt:first-child .chat-images img")].filter((img) => img.complete && img.naturalWidth).length === 8);
+    // Nothing pulls the view back down.
+    await page.waitForTimeout(600);
+    assert.equal(await scroller.evaluate((s) => s.scrollTop), 0);
+    await page.screenshot({ path: "output/playwright/chat-images.png" });
+    for (let pass = 0; pass < 3; pass++) {
+      await scroller.evaluate((s) => { s.scrollTop = s.scrollHeight; });
+      await page.waitForTimeout(150);
+      const away = await first.evaluate((turn) => turn.getBoundingClientRect().bottom < document.querySelector(".chat-transcript").getBoundingClientRect().top - 700);
+      assert.ok(away, "the first prompt is well out of view");
+      // Off screen, the pictures stay, so coming back shows them at once.
+      assert.equal(await images.count(), 8);
+      await scroller.evaluate((s) => { s.scrollTop = 0; });
+      assert.equal(await images.evaluateAll((all) => all.every((img) => img.complete && img.naturalWidth > 0)), true);
+      assert.equal(await images.count(), 8);
+    }
+    // A prompt sent while scrolled up shows at the bottom.
+    await send(page, "Back to the newest turn", 6);
+    await page.waitForFunction(() => { const s = document.querySelector(".chat-transcript"); return s.scrollHeight - s.scrollTop - s.clientHeight < 80; });
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("the save label stays on Saving… while typing and settles on Saved locally once", { timeout: 30_000 }, async () => {
+  const { context, page, errors } = await open();
+  try {
+    const status = page.locator(".sidebar-save [role=status]");
+    await status.getByText("Saved locally", { exact: true }).waitFor();
+    await page.evaluate(() => {
+      const node = document.querySelector(".save-status");
+      window.__labels = [];
+      new MutationObserver(() => window.__labels.push(node.textContent)).observe(node, { subtree: true, childList: true, characterData: true });
+    });
+    await page.getByRole("textbox", { name: "Your prompt" }).pressSequentially("steady typing", { delay: 60 });
+    await page.waitForFunction(() => document.querySelector(".save-status").textContent === "Saved locally");
+    const labels = await page.evaluate(() => window.__labels);
+    assert.deepEqual(labels.filter((label, i) => label !== labels[i - 1]), ["Saving…", "Saved locally"]);
+    assert.equal((await savedCanvas(page))[0].draft, "steady typing");
     assert.deepEqual(errors, []);
   } finally {
     await context.close();

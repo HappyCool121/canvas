@@ -9,7 +9,7 @@ import { CoSSettings } from "./CoSSettings";
 import { TranscriberSettings } from "./TranscriberSettings";
 import type { ModelInfo } from "../shared/models";
 
-const SOURCE = { env: "from .env", session: "this session", saved: "local, remembered" };
+const SOURCE = { env: "from .env", session: "this session", saved: "remembered" };
 const placeholder = (url: string) => /\{[^}]*\}/.test(url);
 
 export function ProviderDialog({
@@ -42,6 +42,8 @@ export function ProviderDialog({
   const defaultBase = (p: Preset | undefined) =>
     p ? state.savedBaseUrls[p.id] ?? (placeholder(p.baseUrl) ? "" : p.baseUrl) : "";
   const [key, setKey] = useState("");
+  // On by default: a key that has to be entered after every restart is easy to lose.
+  const [rememberKey, setRememberKey] = useState(true);
   const [baseUrl, setBaseUrl] = useState(() => defaultBase(preset));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -74,6 +76,8 @@ export function ProviderDialog({
     }
   }
   const showBaseUrl = Boolean(preset && (preset.editableBaseUrl || preset.baseUrlChoices));
+  // Local servers without a key are remembered by address already.
+  const canRemember = Boolean(state.keyStore && preset && (!preset.keyless || key.trim()));
   const groups = [...new Set(state.presets.map((p) => p.group))];
   if (welcomeId) return (
     <div className="modal-backdrop">
@@ -145,7 +149,10 @@ export function ProviderDialog({
             setKey("");
             await request(`/api/providers/${preset.id}`, {
               method: "POST",
-              body: JSON.stringify({ ...(enteredKey ? { key: enteredKey } : {}), ...(showBaseUrl ? { baseUrl: baseUrl.trim() } : {}) }),
+              body: JSON.stringify({
+                ...(enteredKey ? { key: enteredKey, ...(canRemember ? { remember: rememberKey } : {}) } : {}),
+                ...(showBaseUrl ? { baseUrl: baseUrl.trim() } : {}),
+              }),
             });
           }}
         >
@@ -193,6 +200,17 @@ export function ProviderDialog({
                 placeholder={preset.keyless ? "Not needed for a local server" : "Paste your key"}
                 disabled={busy}
               />
+              {canRemember && (
+                <label className="remember-key">
+                  <input
+                    type="checkbox"
+                    checked={rememberKey}
+                    onChange={(e) => setRememberKey(e.target.checked)}
+                    disabled={busy}
+                  />
+                  Remember this key on this computer
+                </label>
+              )}
               {showBaseUrl && (
                 <>
                   <label htmlFor="base-url">Base URL</label>
@@ -217,8 +235,8 @@ export function ProviderDialog({
             </>
           )}
           <p className="key-note">
-            <KeyRound size={12} /> Keys stay in local server memory. They are never saved in your
-            browser or written to disk.
+            <KeyRound size={12} /> Keys stay in local server memory. A remembered key is also saved
+            in a private file on this computer, outside your canvases, and never in your browser.
           </p>
           {error && (
             <p className="form-error" role="alert">
@@ -234,8 +252,8 @@ export function ProviderDialog({
           </button>
         </form>
         <p className="dialog-footnote">
-          Restarting Canvas clears keys entered here; keys from .env reconnect.
-          Disconnect clears a key now and stops its answers in progress.
+          Restarting Canvas clears keys entered here unless remembered; keys from .env reconnect.
+          Disconnect clears a key, forgets a remembered one, and stops its answers in progress.
         </p>
       </section>
     </div>

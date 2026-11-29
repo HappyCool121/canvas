@@ -5,26 +5,32 @@ export const WEBSITE_POLICY =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'";
 
 type Block = { lang: string; code: string };
+// A fenced code block's lines: `open` is the opening fence, `close` the closing
+// one, or the line count when the block runs to the end.
+export type Fence = { lang: string; open: number; close: number };
 
-// Fenced code blocks in Markdown, in order.
-export function codeBlocks(markdown: string): Block[] {
-  const lines = markdown.split(/\r?\n/);
-  const blocks: Block[] = [];
+// Fenced code blocks in Markdown lines, in order.
+export function fences(lines: string[]): Fence[] {
+  const found: Fence[] = [];
   for (let i = 0; i < lines.length; i++) {
     const open = lines[i].match(/^ {0,3}(`{3,}|~{3,})[ \t]*([^\s`]*)/);
     if (!open) continue;
     const marker = open[1];
-    const body: string[] = [];
     let j = i + 1;
     for (; j < lines.length; j++) {
       const close = lines[j].match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
       if (close && close[1][0] === marker[0] && close[1].length >= marker.length) break;
-      body.push(lines[j]);
     }
-    blocks.push({ lang: open[2].toLowerCase(), code: body.join("\n") });
+    found.push({ lang: open[2].toLowerCase(), open: i, close: j });
     i = j;
   }
-  return blocks;
+  return found;
+}
+
+// Fenced code blocks in Markdown, in order.
+export function codeBlocks(markdown: string): Block[] {
+  const lines = markdown.split(/\r?\n/);
+  return fences(lines).map(({ lang, open, close }) => ({ lang, code: lines.slice(open + 1, close).join("\n") }));
 }
 
 const DOCUMENT = /^\s*(<!doctype html|<html[\s>])/i;

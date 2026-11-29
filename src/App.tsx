@@ -253,7 +253,7 @@ export default function App() {
           activeId={canvas.id}
           collapsed={sidebarCollapsed}
           onCollapse={() => { setSidebarCollapsed(true); workspace.setPreference(SIDEBAR_KEY, "collapsed"); }}
-          onImport={workspace.importFile}
+          onImport={(file, folder) => workspace.importFile(file, folder)}
           onRename={workspace.renameCanvas}
           onDelete={(id) => void workspace.deleteCanvas(id)}
           folders={workspace.folders}
@@ -262,9 +262,9 @@ export default function App() {
           onDeleteFolder={workspace.deleteFolder}
           onMoveCanvas={workspace.moveCanvas}
           onToggleFolder={workspace.toggleFolder}
-          onCreate={() => {
+          onCreate={(folder) => {
             setCamera(undefined);
-            workspace.createCanvas();
+            workspace.createCanvas(folder);
             if (matchMedia("(max-width: 700px)").matches) { setSidebarCollapsed(true); workspace.setPreference(SIDEBAR_KEY, "collapsed"); }
             composer.current?.focus({ preventScroll: true });
           }}

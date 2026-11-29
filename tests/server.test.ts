@@ -2,11 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, get, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createApp } from "../server/app";
 import { loadConfig, type EnvConnection } from "../server/config";
+import { openKeyStore, type KeyStore } from "../server/keys";
 import { ApiError, openAICompatible, type ProviderAdapter } from "../server/provider";
 import type { ChatMessage, ProvidersState } from "../shared/types";
 import { MAX_OUTPUT_TOKENS, REASONING_OUTPUT_TOKENS, type ModelInfo } from "../shared/models";
@@ -32,10 +33,10 @@ const deepseekEnv: EnvConnection = { id: "deepseek", key, baseUrl: "https://api.
 type Options = NonNullable<Parameters<typeof createApp>[0]>;
 
 // Every server gets its own data folder, so tests never touch real preferences.
-async function start({ adapter = () => fake(), connections = [deepseekEnv], timeoutMs = 120_000, dataDir }: Partial<Options> = {}) {
+async function start({ adapter = () => fake(), connections = [deepseekEnv], timeoutMs = 120_000, dataDir, keys }: Partial<Options> = {}) {
   const own = dataDir ? undefined : await mkdtemp(path.join(tmpdir(), "canvas-api-"));
   const server: Server = createServer(
-    createApp({ adapter, connections, timeoutMs, dataDir: dataDir ?? own }),
+    createApp({ adapter, connections, timeoutMs, dataDir: dataDir ?? own, keys }),
   );
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -218,6 +219,120 @@ test("several providers connect at once; disconnecting one stops only its answer
     assert.equal(await errorCode(stopped), "timeout");
     assert.deepEqual(await connectedIds(app), ["openai:env"]);
     assert.deepEqual(used, [`deepseek:${key}:deepseek-flash`, "openai:sk-openai-env:gpt-x"]);
+  } finally {
+    await app.close();
+  }
+});
+
+test("a remembered key reconnects after a restart, stays out of the data folder and the API, and Disconnect forgets it", async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "canvas-remember-"));
+  const keysRoot = await mkdtemp(path.join(tmpdir(), "canvas-keys-"));
+  const keysDir = path.join(keysRoot, "Canvas-keys");
+  const keyFile = path.join(keysDir, "keys.json");
+  const stored = async () => JSON.parse(await readFile(keyFile, "utf8"));
+  const used: string[] = [];
+  const adapter: Options["adapter"] = (preset, settings) => fake({
+    generate: async () => { used.push(`${preset.id} ${settings.key}`); return completion; },
+  });
+  const open = (connections: EnvConnection[] = []) => start({ connections, adapter, dataDir, keys: openKeyStore(keysDir) });
+  const connect = (app: Awaited<ReturnType<typeof start>>, body: object) => app.request("/api/providers/deepseek", "POST", body);
+  let app = await open();
+  try {
+    assert.equal((await providers(app)).keyStore, true);
+    let r = await connect(app, { key, remember: true });
+    assert.equal(r.status, 200);
+    assert.deepEqual(((await r.json()) as ProvidersState).connected.map((c) => `${c.id}:${c.source}`), ["deepseek:saved"]);
+    if (process.platform !== "win32") {
+      assert.equal((await stat(keysDir)).mode & 0o777, 0o700);
+      assert.equal((await stat(keyFile)).mode & 0o777, 0o600);
+    }
+    assert.deepEqual(await stored(), { version: 1, keys: { deepseek: { key, baseUrl: "https://api.deepseek.com" } } });
+    // Never in an API response or anywhere in the data folder.
+    for (const route of ["/api/providers", "/api/models", "/api/workspace"])
+      assert.ok(!(await (await app.request(route)).text()).includes(key), route);
+    for (const entry of await readdir(dataDir, { recursive: true, withFileTypes: true }))
+      if (entry.isFile()) assert.ok(!(await readFile(path.join(entry.parentPath, entry.name), "utf8")).includes(key), entry.name);
+    await app.close();
+
+    // A restart without .env reconnects it, so attachments can still be read.
+    app = await open();
+    assert.deepEqual(await connectedIds(app), ["deepseek:saved"]);
+    await app.request("/api/workspace/attachments/page", "PUT", undefined, { body: Buffer.from("png-bytes"), headers: { Origin: app.origin, "Content-Type": "image/png" } });
+    r = await app.request("/api/transcribe", "POST", { attachmentId: "page", provider: "deepseek", model: "deepseek-flash" });
+    assert.equal(r.status, 200);
+    assert.deepEqual(used.splice(0), [`deepseek ${key}`]);
+
+    // A key entered for this session replaces the remembered one and forgets it.
+    r = await connect(app, { key: "sk-synthetic-session-only-key" });
+    assert.deepEqual(((await r.json()) as ProvidersState).connected.map((c) => `${c.id}:${c.source}`), ["deepseek:session"]);
+    assert.deepEqual((await stored()).keys, {});
+    await app.close();
+    app = await open();
+    assert.deepEqual(await connectedIds(app), []);
+    await app.close();
+
+    // A remembered key wins over .env; Disconnect forgets it, and .env returns at the next start.
+    const envKey = "sk-synthetic-env-key-replaced";
+    app = await open([{ ...deepseekEnv, key: envKey }]);
+    assert.deepEqual(await connectedIds(app), ["deepseek:env"]);
+    assert.equal((await connect(app, { key, remember: true })).status, 200);
+    await app.close();
+    app = await open([{ ...deepseekEnv, key: envKey }]);
+    assert.deepEqual(await connectedIds(app), ["deepseek:saved"]);
+    await app.request("/api/workspace/attachments/page", "PUT", undefined, { body: Buffer.from("png-bytes"), headers: { Origin: app.origin, "Content-Type": "image/png" } });
+    await app.request("/api/transcribe", "POST", { attachmentId: "page", provider: "deepseek", model: "deepseek-flash" });
+    assert.deepEqual(used.splice(0), [`deepseek ${key}`]);
+    assert.equal((await app.request("/api/providers/deepseek", "DELETE")).status, 200);
+    assert.deepEqual(await connectedIds(app), []);
+    assert.deepEqual((await stored()).keys, {});
+    await app.close();
+    app = await open([{ ...deepseekEnv, key: envKey }]);
+    assert.deepEqual(await connectedIds(app), ["deepseek:env"]);
+    await app.close();
+
+    // Entries that don't look right are never used.
+    await writeFile(keyFile, JSON.stringify({ version: 1, keys: {
+      deepseek: { key: "short", baseUrl: "https://api.deepseek.com" },
+      openai: { key, baseUrl: "http://api.example.com/v1" },
+      nope: { key, baseUrl: "https://example.com/v1" },
+    } }), { mode: 0o600 });
+    app = await open();
+    assert.deepEqual(await connectedIds(app), []);
+  } finally {
+    await app.close();
+    await rm(dataDir, { recursive: true, force: true });
+    await rm(keysRoot, { recursive: true, force: true });
+  }
+});
+
+test("a key the store can't save isn't connected; without a store, keys last for the session", async () => {
+  let removing = true;
+  const failing: KeyStore = {
+    directory: "unused",
+    entries: () => ({}),
+    set: () => { throw new Error("disk full"); },
+    remove: () => { if (!removing) throw new Error("disk full"); },
+  };
+  let app = await start({ connections: [], keys: failing });
+  try {
+    let r = await app.request("/api/providers/deepseek", "POST", { key, remember: true });
+    assert.equal(r.status, 503);
+    assert.equal(await errorCode(r), "key_store");
+    assert.deepEqual(await connectedIds(app), []);
+    assert.equal((await app.request("/api/providers/deepseek", "POST", { key })).status, 200);
+    assert.deepEqual(await connectedIds(app), ["deepseek:session"]);
+    // Disconnect still disconnects when the remembered key can't be deleted.
+    removing = false;
+    r = await app.request("/api/providers/deepseek", "DELETE");
+    assert.equal(r.status, 503);
+    assert.equal(await errorCode(r), "key_store");
+    assert.deepEqual(await connectedIds(app), []);
+    await app.close();
+
+    app = await start({ connections: [] });
+    assert.equal((await providers(app)).keyStore, false);
+    r = await app.request("/api/providers/deepseek", "POST", { key, remember: true });
+    assert.deepEqual(((await r.json()) as ProvidersState).connected.map((c) => `${c.id}:${c.source}`), ["deepseek:session"]);
   } finally {
     await app.close();
   }

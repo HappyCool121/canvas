@@ -16,8 +16,10 @@ import { RESOURCE, revoked } from "./chatgpt-plan/protocol";
 import { PRESETS, presetById, unfinishedBaseUrl, type Preset } from "../shared/providers";
 import { TRANSCRIBER_KEY, validTranscriberPreference } from "../shared/transcripts";
 import { createTranscriber } from "./transcribe";
+import type { KeyStore } from "./keys";
 
 const MAX_IMAGES_PER_MESSAGE = MAX_IMAGES;
+const KEY_FORMAT = /^[\x21-\x7e]{8,512}$/;
 const MAX_IMAGE_URL_LENGTH = Math.ceil(32 * 1024 * 1024 / 3) * 4 + 64;
 const IMAGE_DATA_URL = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+=*$/;
 
@@ -89,6 +91,9 @@ type Options = {
   adapter?: (preset: Preset, settings: ConnectionSettings) => ProviderAdapter;
   // Providers connected from .env. Keys are never sent to the browser.
   connections?: EnvConnection[];
+  // Keys remembered on this computer, outside the data folder. Without it,
+  // keys entered in the app last only for this process.
+  keys?: KeyStore;
   timeoutMs?: number;
   dataDir?: string;
   chatGPTPlan?: ChatGPTPlan;
@@ -107,6 +112,7 @@ export function createApp({
   fetcher = fetch,
   adapter = (preset, settings) => openAICompatible(preset, settings, fetcher),
   connections: initial = [],
+  keys,
   timeoutMs = 300_000,
   dataDir,
   chatGPTPlan,
@@ -117,8 +123,9 @@ export function createApp({
   app.disable("x-powered-by");
   const workspace = createWorkspace(dataDir);
   const active = new Map<string, { controller: AbortController; provider: string; profileId?: string }>();
-  // Keys live only in this process's memory: a key entered in the app lasts
-  // until Disconnect or a restart. They are never returned, stored or logged.
+  // Keys live in this process's memory: a key entered in the app lasts until
+  // Disconnect or a restart, unless it was remembered in the key store. They
+  // are never returned, written to the data folder or logged.
   const connections = new Map<string, Connection>();
   const connect = (preset: Preset, settings: ConnectionSettings, source: Connection["source"]) =>
     connections.set(preset.id, { preset, settings, source, adapter: adapter(preset, settings) });
@@ -126,6 +133,18 @@ export function createApp({
     const preset = presetById(c.id);
     if (preset) connect(preset, { key: c.key, baseUrl: c.baseUrl }, "env");
   }
+  // A remembered key was entered in the app after .env was written, so it wins.
+  // Entries that no longer look right are left alone and not used.
+  let stored: ReturnType<KeyStore["entries"]> = {};
+  try { stored = keys?.entries() ?? {}; } catch { stored = {}; }
+  for (const [id, entry] of Object.entries(stored)) {
+    const preset = presetById(id);
+    if (!preset || !KEY_FORMAT.test(entry.key)) continue;
+    let baseUrl: string;
+    try { baseUrl = checkBaseUrl(preset, entry.baseUrl); } catch { continue; }
+    connect(preset, { key: entry.key, baseUrl }, "saved");
+  }
+  const keyStoreError = (message: string) => new ApiError(503, "key_store", message);
   const transcriber = createTranscriber({ workspace, adapter: (id) => connections.get(id)?.adapter, timeoutMs });
   let saved: Saved = {};
   const restored = workspace.preferences().then((values) => {
@@ -154,6 +173,7 @@ export function createApp({
     return {
       presets: PRESETS,
       connected,
+      keyStore: Boolean(keys),
       savedBaseUrls: Object.fromEntries(Object.entries(saved).flatMap(([id, entry]) => (entry.baseUrl ? [[id, entry.baseUrl]] : []))),
       ...(plan ? { chatGPTPlan: plan } : {}),
       ...(cosState ? { cos: cosState } : {}),
@@ -277,7 +297,7 @@ export function createApp({
     const preset = presetById(req.params.id);
     if (!preset) return next(new ApiError(404, "unknown_provider", "Choose a supported provider."));
     const key = typeof req.body?.key === "string" && req.body.key.trim() ? req.body.key.trim() : undefined;
-    if (key ? !/^[\x21-\x7e]{8,512}$/.test(key) : !preset.keyless || req.body?.key !== undefined && typeof req.body.key !== "string")
+    if (key ? !KEY_FORMAT.test(key) : !preset.keyless || req.body?.key !== undefined && typeof req.body.key !== "string")
       return next(new ApiError(400, "invalid_key", `Enter a valid ${preset.name} API key.`));
     let baseUrl: string;
     try { baseUrl = checkBaseUrl(preset, req.body?.baseUrl); } catch (error) { return next(error); }
@@ -295,7 +315,18 @@ export function createApp({
       const settings = { key, baseUrl };
       await adapter(preset, settings).validate(controller.signal);
       if (versions.get(preset.id) !== version || controller.signal.aborted) throw new Error("aborted");
-      connect(preset, settings, "session");
+      // Remember the key only when asked; a key entered for this session
+      // replaces, and so forgets, one remembered earlier.
+      const kept = Boolean(keys && key && req.body?.remember === true);
+      try {
+        if (kept) keys!.set(preset.id, { key: key!, baseUrl });
+        else keys?.remove(preset.id);
+      } catch {
+        throw keyStoreError(kept
+          ? "Canvas couldn't save the key in its private key file. Check that folder's permissions, or untick Remember."
+          : "Canvas couldn't update its private key file. Check that folder's permissions and try again.");
+      }
+      connect(preset, settings, kept ? "saved" : "session");
       const keyless = !key && preset.keyless;
       await remember(preset.id, baseUrl !== preset.baseUrl || keyless ? { baseUrl, ...(keyless ? { keyless } : {}) } : undefined);
       res.json(state());
@@ -323,6 +354,10 @@ export function createApp({
     transcriber.stop(preset.id);
     // A disconnected local server no longer reconnects at startup; its address stays for next time.
     if (saved[preset.id]?.keyless) await remember(preset.id, { baseUrl: saved[preset.id].baseUrl });
+    // Disconnect forgets a remembered key too.
+    try { keys?.remove(preset.id); } catch {
+      return next(keyStoreError("Disconnected, but Canvas couldn't delete the remembered key from its private key file. Check that folder's permissions and disconnect again."));
+    }
     res.json(state());
   });
 

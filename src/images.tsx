@@ -109,14 +109,16 @@ export function blobToDataUrl(blob: Blob) {
   });
 }
 
-type ImageLoader = (id: string) => Promise<string | undefined>;
+// `peek` returns an image's URL at once when it is already loaded.
+export type ImageLoader = ((id: string) => Promise<string | undefined>) & { peek?: (id: string) => string | undefined };
 export const ImageLoaderContext = createContext<ImageLoader>(async () =>
   undefined,
 );
 
 export function useImageUrl(id: string) {
   const load = useContext(ImageLoaderContext);
-  const [url, setUrl] = useState<string>();
+  // A loaded image shows on the first render, with no empty frame.
+  const [url, setUrl] = useState<string | undefined>(() => load.peek?.(id));
   useEffect(() => {
     let live = true;
     load(id)
@@ -135,9 +137,18 @@ export function useImageUrl(id: string) {
 export function Thumbnail({ image, generated = false }: { image: ImageRef; generated?: boolean }) {
   const [visible, setVisible] = useState(false);
   const element = useRef<HTMLSpanElement>(null);
+  // Loaded once it comes near the view, then kept: scrolling back shows it at
+  // once instead of an empty box and a second decode. Inside a scrolling panel
+  // the margin counts from that panel, so images load before they appear.
   useEffect(() => {
-    const observer = new IntersectionObserver(entries => setVisible(entries.some(e => e.isIntersecting)), { rootMargin: "120px" });
-    if (element.current) observer.observe(element.current);
+    const target = element.current;
+    if (!target) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((e) => e.isIntersecting)) return;
+      setVisible(true);
+      observer.disconnect();
+    }, { root: target.closest<HTMLElement>("[data-scroll-root]"), rootMargin: "600px" });
+    observer.observe(target);
     return () => observer.disconnect();
   }, []);
   return <span ref={element} className="thumbnail" style={{ aspectRatio: `${image.width} / ${image.height}` }}>{visible && <ThumbnailImage image={image} generated={generated} />}</span>;
@@ -145,7 +156,7 @@ export function Thumbnail({ image, generated = false }: { image: ImageRef; gener
 function ThumbnailImage({ image, generated }: { image: ImageRef; generated: boolean }) {
   const url = useImageUrl(image.id);
   const page = documentPage(image);
-  return url ? <img src={url} alt={page ? `${page.name}, page ${page.page}` : generated ? "Generated image" : "Attached image"} draggable={false} /> : null;
+  return url ? <img src={url} alt={page ? `${page.name}, page ${page.page}` : generated ? "Generated image" : "Attached image"} draggable={false} decoding="async" width={image.width} height={image.height} /> : null;
 }
 
 
