@@ -17,6 +17,7 @@ import {
   type HistoryMessage,
   type PlacementRect,
 } from "../shared/graph";
+import { placeGenerated } from "../shared/generated";
 import {
   attachmentNames,
   parseTranscriber,
@@ -222,8 +223,8 @@ export function useWorkspace(models: ModelInfo[]) {
     const pending = untranscribed(history);
     if (!pending.length) return history;
     const names = new Map<string, string>();
-    for (const { images = [] } of history)
-      attachmentNames(images).forEach((name, index) => { if (!names.has(images[index].id)) names.set(images[index].id, name); });
+    for (const { images = [], role } of history)
+      attachmentNames(images, role === "assistant").forEach((name, index) => { if (!names.has(images[index].id)) names.set(images[index].id, name); });
     const label = modelList.current.find((m) => m.provider === transcriber.provider && m.id === transcriber.id)?.label ?? transcriber.id;
     const saved = new Map<string, Transcript>();
     const queue = [...pending];
@@ -292,7 +293,11 @@ export function useWorkspace(models: ModelInfo[]) {
       const sourceId = answer?.summary?.canvasId;
       const source = sourceId ? data.current.find((c) => c.id === sourceId) : canvas;
       if (!source) throw new Error("The canvas this summary came from was deleted. Choose Leave it out.");
-      let history = requestHistory(canvas, answerId, source);
+      // Images an answer generated go where this route can take them: Chat On
+      // Steroids gets a note (the ChatGPT chat that made them has them), a model
+      // that sees images gets them with the next prompt, and any other model
+      // reads them as text below.
+      let history = placeGenerated(requestHistory(canvas, answerId, source), provider === COS ? "cos" : vision ? "vision" : "text");
       // Chat On Steroids and models that can't see images get each image as
       // the transcript a model that sees images wrote, read once and saved.
       const transcriber = parseTranscriber(preferencesRef.current[TRANSCRIBER_KEY]);
@@ -349,6 +354,7 @@ export function useWorkspace(models: ModelInfo[]) {
           content: response.content,
           truncated: response.finishReason === "length",
           usage: response.usage,
+          ...(response.images?.length ? { images: response.images } : {}),
           ...(response.cos ? { cos: response.cos } : {}),
           completedAt: Date.now(),
           error: undefined,

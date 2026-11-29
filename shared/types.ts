@@ -105,6 +105,8 @@ export type Completion = {
   finishReason: "stop" | "length";
   usage?: Usage;
   cos?: CoSLink;
+  // Images generated with the answer, already stored as attachments.
+  images?: ImageRef[];
 };
 // Where a Chat On Steroids answer lives. `digest` fingerprints the messages the
 // chat has seen up to and including this answer, so a follow-up continues the

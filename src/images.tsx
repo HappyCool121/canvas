@@ -131,7 +131,8 @@ export function useImageUrl(id: string) {
   return url;
 }
 
-export function Thumbnail({ image }: { image: ImageRef }) {
+// `generated`: an image a model made with its answer, not one the person attached.
+export function Thumbnail({ image, generated = false }: { image: ImageRef; generated?: boolean }) {
   const [visible, setVisible] = useState(false);
   const element = useRef<HTMLSpanElement>(null);
   useEffect(() => {
@@ -139,12 +140,12 @@ export function Thumbnail({ image }: { image: ImageRef }) {
     if (element.current) observer.observe(element.current);
     return () => observer.disconnect();
   }, []);
-  return <span ref={element} className="thumbnail" style={{ aspectRatio: `${image.width} / ${image.height}` }}>{visible && <ThumbnailImage image={image} />}</span>;
+  return <span ref={element} className="thumbnail" style={{ aspectRatio: `${image.width} / ${image.height}` }}>{visible && <ThumbnailImage image={image} generated={generated} />}</span>;
 }
-function ThumbnailImage({ image }: { image: ImageRef }) {
+function ThumbnailImage({ image, generated }: { image: ImageRef; generated: boolean }) {
   const url = useImageUrl(image.id);
   const page = documentPage(image);
-  return url ? <img src={url} alt={page ? `${page.name}, page ${page.page}` : "Attached image"} draggable={false} /> : null;
+  return url ? <img src={url} alt={page ? `${page.name}, page ${page.page}` : generated ? "Generated image" : "Attached image"} draggable={false} /> : null;
 }
 
 

@@ -370,7 +370,7 @@ export function Composer({
               </span>
               {!generating && parent && (
                 <strong>
-                  {plainText(parent.content).slice(0, 80) || "Image prompt"}
+                  {plainText(parent.content).slice(0, 80) || (parent.role === "assistant" ? "Generated image" : "Image prompt")}
                 </strong>
               )}
               <GitBranch size={12} />

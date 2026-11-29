@@ -8,7 +8,7 @@ import type { AddressInfo } from "node:net";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { ATTACH_ROUTE, BRANCH_FEATURE, PLAIN_FEATURE, TEXT_CAP, TEXT_ROUTE } from "../server/cos/protocol";
+import { ATTACH_ROUTE, BRANCH_FEATURE, IMAGE_ROUTE, IMAGES_FEATURE, PLAIN_FEATURE, TEXT_CAP, TEXT_ROUTE } from "../server/cos/protocol";
 
 type Row = Record<string, unknown> & { seq: number; position: number; kind: string; text?: string };
 type Session = { id: string; conversationId: string | null; events: Row[]; activeTurnId: string | null };
@@ -21,6 +21,15 @@ type Input = {
 const SEND_FIELDS = ["id", "sessionId", "projectId", "text", "interrupt", "model", "reasoningEffort"];
 // What CoS's page says when ChatGPT offers no Branch in new chat (BRANCH_ERRORS).
 export const BRANCH_UNAVAILABLE = "ChatGPT did not offer Branch in new chat for that reply. Open the original chat, then try again.";
+// A real 1×1 lossless WebP; `webp(salt)` appends bytes that decoders ignore, so
+// each image is its own file.
+const PIXEL = Buffer.from("UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==", "base64");
+export const webp = (salt: string) => Buffer.concat([PIXEL, Buffer.from(salt)]);
+// Images ChatGPT generates for a turn. The classic page records a final answer
+// with them (empty unless `text`); the newer page records none for an answer
+// that is only images. Each preview is kept `lagMs` after the turn ends, or
+// stays pending, or is given up with that error.
+export type ImageTurn = { count?: number; shell?: "classic" | "new"; text?: boolean; lagMs?: number; preview?: "available" | "pending" | string };
 export type Behavior = {
   // The answer to a delivered message; `null` holds the turn open until release().
   reply: (text: string, session: string) => string | null;
@@ -35,11 +44,14 @@ export type Behavior = {
   refuseBranch: boolean;
   // How many whole-text reads answer 503 busy before one succeeds.
   textBusy: number;
+  // The next turns make images, and how many image reads answer 503 busy.
+  image: ImageTurn | null;
+  imageBusy: number;
   delayMs: number;
 };
 
-export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolean; fullText?: boolean; attachments?: boolean; protocol?: number; streamLifeMs?: number; streamsBusy?: boolean; stock?: boolean; branching?: boolean } = {}) {
-  const settings = { actions: true, modelsReady: true, fullText: true, attachments: true, protocol: 1, streamLifeMs: 30_000, streamsBusy: false, stock: false, branching: true, ...options };
+export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolean; fullText?: boolean; attachments?: boolean; protocol?: number; streamLifeMs?: number; streamsBusy?: boolean; stock?: boolean; branching?: boolean; images?: boolean } = {}) {
+  const settings = { actions: true, modelsReady: true, fullText: true, attachments: true, protocol: 1, streamLifeMs: 30_000, streamsBusy: false, stock: false, branching: true, images: true, ...options };
   const directory = await mkdtemp(path.join(tmpdir(), "canvas-cos-"));
   let token = randomBytes(24).toString("base64url");
   const behavior: Behavior = {
@@ -52,12 +64,17 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
     branchFails: false,
     refuseBranch: false,
     textBusy: 0,
+    image: null,
+    imageBusy: 0,
     delayMs: 20,
   };
   const sessions = new Map<string, Session>();
   const inputs: Input[] = [];
   // Images staged by POST /v1/attachments, by id.
   const staged = new Map<string, { name: string; bytes: Buffer }>();
+  // Kept previews of generated images, by session and event position.
+  const previews = new Map<string, Buffer>();
+  let pictures = 0;
   const requests: Array<{ method: string; path: string; headers: IncomingMessage["headers"]; body?: Record<string, unknown> }> = [];
   const listeners = new Map<string, Set<(row: Row) => void>>();
   const held = new Map<string, () => void>();
@@ -67,7 +84,8 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
   const project = ({ text, ...row }: Row) => text === undefined ? row : { ...row, message: cut(text) };
   function record(session: Session, row: Record<string, unknown> & { kind: string; text?: string }) {
     const seq = session.events.length;
-    const full: Row = { ...row, seq, position: seq, time: Date.now() };
+    // A revised row keeps its first position and takes a new seq.
+    const full: Row = { ...row, seq, position: typeof row.position === "number" ? row.position : seq, time: Date.now() };
     session.events.push(full);
     for (const listener of listeners.get(session.id) ?? []) listener(full);
     return full;
@@ -86,7 +104,7 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
       if (source) {
         const end = source.events.findIndex(row => row.messageId === input.branch!.messageId);
         for (const { seq: _seq, position: _position, time: _time, ...row } of source.events.slice(0, end + 1))
-          if (row.kind === "user_message" || row.kind === "assistant_message") record(session, { ...row, inputId: undefined, branched: true });
+          if (row.kind === "user_message" || row.kind === "assistant_message" || row.kind === "native_image") record(session, { ...row, inputId: undefined, branched: true });
       }
     }
     session.conversationId ??= crypto.randomUUID();
@@ -102,8 +120,25 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
         session.activeTurnId = null;
         return;
       }
+      const image = behavior.image;
       if (behavior.chatError) record(session, { kind: "chat_error", turnId, text: "You’ve reached the usage limit", blocking: true, recoverable: false });
-      else record(session, { kind: "assistant_message", turnId, text: answer, messageId: crypto.randomUUID(), final: true, state: "final", resolvedModel: input.model });
+      else if (image) {
+        // Each image is ChatGPT's own message, recorded pending until its preview is kept.
+        const made = Array.from({ length: image.count ?? 1 }, () => record(session, {
+          kind: "native_image", turnId, messageId: crypto.randomUUID(), providerStatus: "finished_successfully",
+          previewStatus: "pending", width: 1024, height: 1024,
+        }));
+        if (image.shell !== "new" || image.text)
+          record(session, { kind: "assistant_message", turnId, text: image.text ? answer : "", messageId: crypto.randomUUID(), final: true, state: "final", resolvedModel: input.model });
+        setTimeout(() => {
+          for (const { seq: _seq, time: _time, ...row } of made) {
+            if (image.preview === "pending") continue;
+            if (image.preview && image.preview !== "available") { record(session, { ...row, previewStatus: "unavailable", previewError: image.preview }); continue; }
+            previews.set(`${session.id}/${row.position}`, webp(`image-${++pictures}`));
+            record(session, { ...row, previewStatus: "available", previewWidth: 1, previewHeight: 1 });
+          }
+        }, image.lagMs ?? 0);
+      } else record(session, { kind: "assistant_message", turnId, text: answer, messageId: crypto.randomUUID(), final: true, state: "final", resolvedModel: input.model });
       record(session, { kind: "turn_end", turnId, outcome: behavior.chatError ? "failed" : behavior.outcome });
       session.activeTurnId = null;
     }, behavior.delayMs);
@@ -138,9 +173,9 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
     if (req.method === "GET" && route === "/v1/health")
       return reply(res, 200, {
         ok: true, protocol: settings.protocol, appVersion: "2.1.55-test",
-        routes: ["/v1/health", "/v1/sessions/{id}/events", ...(settings.fullText ? [TEXT_ROUTE] : [])],
+        routes: ["/v1/health", "/v1/sessions/{id}/events", ...(settings.fullText ? [TEXT_ROUTE] : []), ...(settings.images && !settings.stock ? [IMAGE_ROUTE] : [])],
         actions: { enabled: settings.actions, routes: ["POST /v1/inputs", ...(settings.attachments ? [ATTACH_ROUTE] : [])] },
-        ...(settings.stock ? {} : { features: [PLAIN_FEATURE, "whole-text-events", ...(settings.branching ? [BRANCH_FEATURE] : [])] }),
+        ...(settings.stock ? {} : { features: [PLAIN_FEATURE, "whole-text-events", ...(settings.branching ? [BRANCH_FEATURE] : []), ...(settings.images ? [IMAGES_FEATURE] : [])] }),
       });
     if (req.method === "GET" && route === "/v1/models")
       return reply(res, 200, settings.modelsReady ? {
@@ -242,6 +277,14 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
         if (!row) return reply(res, 404, { error: "message_not_found" });
         return reply(res, 200, { messageId, turnId: row.turnId ?? null, final: row.final, text: `${row.text}`, chars: row.text!.length, truncated: false });
       }
+      if (req.method === "GET" && (match = rest.match(/^\/images\/(\d+)$/)) && settings.images && !settings.stock) {
+        if (behavior.imageBusy > 0) { behavior.imageBusy--; return reply(res, 503, { error: "busy", detail: "too many journal reads in flight; retry shortly" }); }
+        const position = Number(match[1]);
+        const bytes = previews.get(`${session.id}/${position}`);
+        const row = session.events.filter(e => e.kind === "native_image" && e.position === position).at(-1);
+        if (!bytes || !row) return reply(res, 404, { error: "image_not_found" });
+        return reply(res, 200, { position, messageId: row.messageId, turnId: row.turnId ?? null, mimeType: "image/webp", width: 1, height: 1, bytes: bytes.length, data: bytes.toString("base64") });
+      }
     }
     return reply(res, 404, { error: "not_found" });
   });
@@ -259,6 +302,7 @@ export async function fakeCoS(options: { actions?: boolean; modelsReady?: boolea
     sessions,
     inputs,
     staged,
+    previews,
     requests,
     get token() { return token; },
     // Finishes a held answer.

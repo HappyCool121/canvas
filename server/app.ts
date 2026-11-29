@@ -1,15 +1,17 @@
+import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { checkImageBudget, MAX_IMAGES, MAX_REQUEST_BYTES } from "../shared/attachments";
 import express from "express";
 import { createWorkspace, intactGraph, validId, validCanvas } from "./workspace";
 import { validColorsPreference, validFoldersPreference, FOLDERS_KEY, COLORS_KEY } from "../shared/folders";
-import type { ChatMessage, CoSLink, ProviderConnection, ProvidersState } from "../shared/types";
+import type { ChatMessage, CoSLink, Completion, ImageRef, ProviderConnection, ProvidersState } from "../shared/types";
 import { ApiError, openAICompatible, type ConnectionSettings, type ProviderAdapter } from "./provider";
 import { catalogIds, modelInfo } from "./catalog";
 import type { EnvConnection } from "./config";
 import { CHATGPT_PLAN, COS, COS_NAME, LEGACY_MODEL, LEGACY_PROVIDER, MODEL_ID, REASONING_KEY, validReasoning, validReasoningPreference, type ModelInfo } from "../shared/models";
 import { planIssue, type ChatGPTPlan } from "./chatgpt-plan";
 import { cosDisconnected, cosIssue, type CoSBridge } from "./cos";
+import type { Generated } from "./cos/images";
 import { RESOURCE, revoked } from "./chatgpt-plan/protocol";
 import { PRESETS, presetById, unfinishedBaseUrl, type Preset } from "../shared/providers";
 import { TRANSCRIBER_KEY, validTranscriberPreference } from "../shared/transcripts";
@@ -423,6 +425,21 @@ export function createApp({
     }
     const plan = providerId === CHATGPT_PLAN ? chatGPTPlan : undefined;
     const steroids = providerId === COS ? cos : undefined;
+    // Images generated with an answer are stored before it is returned, so the
+    // canvas that saves it can refer to them. The same bytes get the same id.
+    const keepGenerated = async ({ generated, ...completion }: Completion & { generated?: Generated[] }): Promise<Completion> => {
+      if (!generated?.length) return completion;
+      const images: ImageRef[] = [];
+      try {
+        for (const { data, mime, width, height } of generated) {
+          const id = `generated-${createHash("sha256").update(`${mime}\0`).update(data).digest("hex").slice(0, 48)}`;
+          images.push({ id: await workspace.putAttachment(id, data, mime), mime, bytes: data.length, width, height });
+        }
+      } catch {
+        throw new ApiError(500, "storage_error", "Could not save this answer’s images to local Canvas files. Check available disk space, then retry; your prompt won’t be sent again.");
+      }
+      return { ...completion, images };
+    };
     const preset = presetById(providerId);
     if (providerId === CHATGPT_PLAN && (!plan || !validId(profileId))) return next(revoked());
     if (steroids && !steroids.state().enabled)
@@ -436,7 +453,7 @@ export function createApp({
     const provider: Pick<ProviderAdapter, "generate" | "upload"> = plan
       ? { generate: (model, messages, signal, options) => plan.generate(profileId, model, messages, signal, options?.reasoning) }
       : steroids
-        ? { generate: (model, messages, signal, options) => steroids.generate({ model, reasoning: options?.reasoning, messages, parent: validCoSLink(cosLink) ? cosLink : undefined, inputId, signal }) }
+        ? { generate: async (model, messages, signal, options) => keepGenerated(await steroids.generate({ model, reasoning: options?.reasoning, messages, parent: validCoSLink(cosLink) ? cosLink : undefined, inputId, signal })) }
         : connection!.adapter;
     if (active.has(canvasId)) {
       next(

@@ -4,8 +4,10 @@ import { COS, COS_NAME, MODEL_ID, REASONING_LEVELS, type ModelInfo } from "../..
 import { ApiError } from "../provider";
 import { cosClient, CoSError, type CoSClient } from "./client";
 import { cosDirectories, locate } from "./locate";
-import { ATTACH_ROUTE, BRANCH_FEATURE, PLAIN_FEATURE, PROTOCOL, TEXT_ROUTE, type Event, type Events, type Health, type Input, type Inputs, type MessageText, type Models, type SessionDetail, type Staged } from "./protocol";
+import { ATTACH_ROUTE, BRANCH_FEATURE, IMAGE_ROUTE, IMAGES_FEATURE, PLAIN_FEATURE, PROTOCOL, TEXT_ROUTE, type Event, type Events, type Health, type Input, type Inputs, type MessageText, type Models, type NativeImage, type SessionDetail, type Staged } from "./protocol";
+import { checkedPreview, finished, kept, lost, MAX_GENERATED, type Generated } from "./images";
 import { digest, followUpMessage, isSummaryRequest, openingMessage, type Outgoing } from "./transcript";
+import { withGeneratedNote } from "../../shared/generated";
 
 const ISSUES: Record<Exclude<CoSStatus, "off" | "connected">, PlanIssue> = {
   not_found: { code: "cos_not_found", message: "Chat On Steroids isn’t running with its local control API. Open it and turn on Settings → General → For developers → Local control API." },
@@ -24,6 +26,8 @@ export const cosIssue = (error: unknown): PlanIssue =>
 export const cosDisconnected = () => new ApiError(503, "cos_disconnected", "Chat On Steroids was disconnected. Your prompt is saved; connect it again to retry.");
 
 const EVENT_KINDS = ["user_message", "assistant_message", "turn_end", "chat_error"];
+// Turn outcomes whose answer is saved.
+const ANSWERED = ["completed", "unknown", "interrupted"];
 // ChatGPT's own conversation and message ids. Only these name a reply ChatGPT can branch at.
 const NATIVE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SESSION_ID = /^[0-9a-z-]{8,64}$/;
@@ -75,13 +79,19 @@ export function createCoSBridge({
   streamMs = 60_000,
   // How long a ChatGPT error card may stand with no answer after it before the attempt fails.
   errorMs = 60_000,
-}: { directories?: string[]; fetcher?: typeof fetch; waitMs?: number; pollMs?: number; streamMs?: number; errorMs?: number } = {}) {
+  // How long after the turn ends CoS may still be copying a generated image,
+  // and how long an answer waits for images recorded just after its end.
+  imageMs = 60_000,
+  settleMs = 1_000,
+}: { directories?: string[]; fetcher?: typeof fetch; waitMs?: number; pollMs?: number; streamMs?: number; errorMs?: number; imageMs?: number; settleMs?: number } = {}) {
   let enabled = false;
   let status: CoSStatus = "off";
   // This CoS build stages images for a message.
   let images = false;
   // This CoS build starts a new chat as ChatGPT's own branch of another.
   let branching = false;
+  // This CoS build returns the images ChatGPT generates.
+  let generated = false;
   let link: Link | undefined;
   let catalog: { until: number; images: boolean; models: ModelInfo[] } | undefined;
 
@@ -117,6 +127,7 @@ export function createCoSBridge({
     const features = Array.isArray(health.features) ? health.features : [];
     if (!Array.isArray(health.routes) || !health.routes.includes(TEXT_ROUTE) || !features.includes(PLAIN_FEATURE)) failed("outdated");
     branching = features.includes(BRANCH_FEATURE);
+    generated = features.includes(IMAGES_FEATURE) && health.routes.includes(IMAGE_ROUTE);
     images = Array.isArray(health.actions?.routes) && health.actions.routes.includes(ATTACH_ROUTE);
     link = { client, health };
     status = health.actions?.enabled ? "connected" : "actions_off";
@@ -157,6 +168,7 @@ export function createCoSBridge({
     catalog = undefined;
     images = false;
     branching = false;
+    generated = false;
   }
 
   async function models(signal?: AbortSignal): Promise<ModelInfo[]> {
@@ -234,11 +246,17 @@ export function createCoSBridge({
       throw error;
     }
     if (!detail.session?.conversationId || detail.live?.activeTurnId || detail.live?.stopPending) return;
-    const tail = await client.get<Events>(`/v1/sessions/${sessionId}/events?kinds=user_message,assistant_message&limit=20`, signal);
+    const kinds = generated ? "user_message,assistant_message,native_image" : "user_message,assistant_message";
+    const tail = await client.get<Events>(`/v1/sessions/${sessionId}/events?kinds=${kinds}&limit=${generated ? 40 : 20}`, signal);
     const rows = tail.events.filter(event => !event.unreadable).sort((a, b) => a.position - b.position || a.seq - b.seq);
     const lastFinal = rows.filter(event => event.kind === "assistant_message" && event.final).at(-1);
     const lastUser = rows.filter(event => event.kind === "user_message").at(-1);
-    if (!lastFinal || lastFinal.messageId !== parent.messageId || (lastUser && lastUser.position > lastFinal.position)) return;
+    const latest = (event: Event) => !lastUser || event.position > lastUser.position;
+    // The answer is the chat's latest: its final text, or for an answer that is
+    // only images (ChatGPT's newer page records no text for it), its image.
+    const text = Boolean(lastFinal && lastFinal.messageId === parent.messageId && latest(lastFinal));
+    const picture = rows.some(event => event.kind === "native_image" && event.messageId === parent.messageId && latest(event));
+    if (!text && !picture) return;
     const head = await client.get<Events>(`/v1/sessions/${sessionId}/events?limit=1`, signal);
     return { sessionId, from: head.nextFrom };
   }
@@ -266,10 +284,17 @@ export function createCoSBridge({
   // Follows the chat until the turn our message started ends.
   async function answer(client: CoSClient, sessionId: string, inputId: string, from: number, signal: AbortSignal) {
     const deadline = Date.now() + waitMs;
+    // Generated images are followed only with a build that returns them.
+    const withImages = generated;
+    const kinds = withImages ? [...EVENT_KINDS, "native_image"] : EVENT_KINDS;
     let cursor = from;
     let started = false;
+    // Where our message sits: images recorded before it belong to earlier answers.
+    let asked = -1;
     let turnId: string | undefined;
     let final: Event | undefined;
+    // This turn's generated images by position, each at its newest revision.
+    const pictures = new Map<number, Event>();
     let ended: Event | undefined;
     let endedAt = 0;
     let delivered = false;
@@ -282,10 +307,16 @@ export function createCoSBridge({
       if (event.kind === "user_message" && event.inputId === inputId) {
         started = true;
         turnId = event.turnId;
+        asked = event.position;
         return;
       }
       if (!started || (turnId && event.turnId && event.turnId !== turnId)) return;
-      if (event.kind === "assistant_message") {
+      if (event.kind === "native_image") {
+        if (!withImages || !event.messageId || !(event.position > asked)) return;
+        const known = pictures.get(event.position);
+        if (!known || event.seq > known.seq) pictures.set(event.position, event);
+        shownAt = 0;
+      } else if (event.kind === "assistant_message") {
         shownAt = 0;
         if (event.final) final = event;
       } else if (event.kind === "chat_error" && event.blocking)
@@ -295,12 +326,24 @@ export function createCoSBridge({
         if (!event.recoverable) shownAt = Date.now();
       } else if (event.kind === "turn_end" && !ended) { ended = event; endedAt = Date.now(); }
     };
-    // Done at the turn's end once its final answer is in, or a moment later without one.
-    const done = () => Boolean(ended && (final || Date.now() - endedAt > 5_000));
+    // An answer is its final text, its generated images, or both.
+    const answered = () => Boolean(final) || pictures.size > 0;
+    // An image still to be copied: finished in ChatGPT, or just ended, and
+    // neither kept by CoS nor given up for good.
+    const awaited = (picture: Event) => !kept(picture) && !lost(picture) && (finished(picture) || Date.now() - endedAt < 5_000);
+    // Done at the turn's end once its answer is in, or a moment later without
+    // one. Images may be recorded just after the end, and copied a while after.
+    const done = () => {
+      if (!ended) return false;
+      const since = Date.now() - endedAt;
+      if (!answered()) return since > 5_000;
+      if (!withImages || !ANSWERED.includes(ended.outcome ?? "")) return true;
+      return since >= settleMs && (since > imageMs || ![...pictures.values()].some(awaited));
+    };
     // An error card that ChatGPT keeps showing, with no answer after it, ends the wait.
-    const refused = () => Boolean(shownAt && !final && Date.now() - shownAt > errorMs);
+    const refused = () => Boolean(shownAt && !answered() && Date.now() - shownAt > errorMs);
     const poll = async () => {
-      const page = await client.get<Events>(`/v1/sessions/${sessionId}/events?from=${cursor}&kinds=${EVENT_KINDS.join(",")}&limit=100`, signal);
+      const page = await client.get<Events>(`/v1/sessions/${sessionId}/events?from=${cursor}&kinds=${kinds.join(",")}&limit=100`, signal);
       for (const event of [...page.events].sort((a, b) => a.seq - b.seq)) read(event);
       cursor = Math.max(cursor, page.nextFrom);
     };
@@ -329,7 +372,7 @@ export function createCoSBridge({
       const until = Math.min(deadline, shownAt ? shownAt + errorMs + 1 : Infinity);
       const life = AbortSignal.any([signal, AbortSignal.timeout(Math.min(streamMs, Math.max(1, until - Date.now())))]);
       try {
-        for await (const event of client.stream(sessionId, cursor, EVENT_KINDS, life)) {
+        for await (const event of client.stream(sessionId, cursor, kinds, life)) {
           const before = shownAt;
           read(event);
           // An error card shortens how long to listen for an answer.
@@ -345,12 +388,40 @@ export function createCoSBridge({
     }
     const outcome = (ended as Event | undefined)?.outcome;
     // What ChatGPT showed instead of an answer says more than the turn's outcome.
-    if (!final && shown) throw new ApiError(502, "cos_chat_error", shownError(shown));
-    if (!final || !["completed", "unknown", "interrupted"].includes(outcome ?? ""))
+    if (!answered() && shown) throw new ApiError(502, "cos_chat_error", shownError(shown));
+    // Images ChatGPT never finished aren't part of the answer.
+    const images = [...pictures.values()].filter(finished).sort((a, b) => a.position - b.position);
+    if ((!final && !images.length) || !ANSWERED.includes(outcome ?? ""))
       throw new ApiError(502, "cos_turn_failed", outcome && outcome !== "completed"
         ? `ChatGPT’s answer ${outcome === "stopped" ? "was stopped" : outcome === "failed" ? "failed" : "stalled"} in Chat On Steroids. Your prompt is saved; you can retry.`
         : "Chat On Steroids recorded no answer for this message. Your prompt is saved; you can retry.");
-    return { final, interrupted: outcome === "interrupted" };
+    if (images.some(picture => !kept(picture) && !lost(picture)))
+      throw new ApiError(502, "cos_images_pending", "ChatGPT made an image, but Chat On Steroids hasn’t copied it yet. Keep the chat open in ChatGPT, then retry; your prompt won’t be sent again.");
+    return { final, images, interrupted: outcome === "interrupted" };
+  }
+
+  // The kept previews of the answer's images, in order. One CoS no longer has
+  // or that isn't what its event says is left out; a read that keeps failing
+  // is an error to retry, which reads again and never sends the message twice.
+  async function generatedImages(client: CoSClient, sessionId: string, pictures: Event[], signal: AbortSignal): Promise<Generated[]> {
+    const result: Generated[] = [];
+    for (const picture of pictures.filter(kept).slice(0, MAX_GENERATED)) {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const image = checkedPreview(await client.get<NativeImage>(`/v1/sessions/${sessionId}/images/${picture.position}`, signal), picture);
+          if (image) result.push(image);
+          break;
+        } catch (error) {
+          if (signal.aborted) throw error;
+          if (error instanceof CoSError && error.status === 404) break;
+          const transient = error instanceof CoSError && (error.status === 0 || error.status === 503 || error.status === 504);
+          if (!transient || attempt >= 5)
+            throw new ApiError(502, "cos_image_read_failed", "Chat On Steroids couldn’t return an image from this answer just now. Retry to read it again; your prompt won’t be sent twice.");
+          await sleep(Math.min(pollMs * 2 ** attempt, 8_000), signal);
+        }
+      }
+    }
+    return result;
   }
 
   // The answer whole, as Markdown export reads it: links and drawn tables as
@@ -388,7 +459,7 @@ export function createCoSBridge({
     if (turnId) await client.post(`/v1/sessions/${sessionId}/stop`, { turnId }, signal);
   }
 
-  async function generate({ model, reasoning, messages, parent, inputId, signal }: GenerateRequest): Promise<Completion & { cos: CoSLink }> {
+  async function generate({ model, reasoning, messages, parent, inputId, signal }: GenerateRequest): Promise<Completion & { cos: CoSLink; generated?: Generated[] }> {
     // Allow actions may have been switched on since the last look.
     if (enabled && status !== "connected") await open(signal).catch(() => {});
     const offered = (await models(signal)).find(m => m.id === model);
@@ -473,18 +544,27 @@ export function createCoSBridge({
           await fresh(fallback);
           turn = await answer(client, sessionId, id, from, signal);
         }
-        const { final, interrupted } = turn;
-        const { content, cut } = await wholeText(client, sessionId, final, signal);
-        if (!content.trim()) throw new ApiError(502, "invalid_response", "Chat On Steroids returned an empty answer. Your prompt is saved; you can retry.");
+        const { final, images: pictures, interrupted } = turn;
+        // An answer that is only images may have no text at all.
+        const { content, cut } = final ? await wholeText(client, sessionId, final, signal) : { content: "", cut: false };
+        const saved = pictures.length ? await generatedImages(client, sessionId, pictures, signal) : [];
+        if (!content.trim() && !saved.length)
+          throw pictures.length
+            ? new ApiError(502, "cos_images_unavailable", "ChatGPT made an image, but Chat On Steroids couldn’t keep a copy of it (its image storage may be full). Open the chat in ChatGPT to see it, or retry to ask ChatGPT again.")
+            : new ApiError(502, "invalid_response", "Chat On Steroids returned an empty answer. Your prompt is saved; you can retry.");
+        // Where a follow-up continues: the final text, or the last image of an answer without one.
+        const messageId = final?.messageId ?? pictures.at(-1)?.messageId;
         return {
           content,
-          model: typeof final.resolvedModel === "string" && MODEL_ID.test(final.resolvedModel) ? final.resolvedModel : model,
+          model: typeof final?.resolvedModel === "string" && MODEL_ID.test(final.resolvedModel) ? final.resolvedModel : model,
           finishReason: cut || interrupted ? "length" : "stop",
           cos: {
             sessionId,
-            ...(final.messageId ? { messageId: final.messageId } : {}),
-            digest: digest([...messages, { role: "assistant", content }]),
+            ...(messageId ? { messageId } : {}),
+            // The answer as Canvas sends it later: its text, and a note for its images.
+            digest: digest([...messages, { role: "assistant", content: withGeneratedNote(content, saved.length) }]),
           },
+          ...(saved.length ? { generated: saved } : {}),
         };
       }, signal);
     } catch (error) {

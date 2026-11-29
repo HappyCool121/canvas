@@ -27,10 +27,10 @@ export function PendingDots({ message }: { message: Pick<Message, "id" | "summar
 }
 
 // What the model that read a prompt's images wrote for each, collapsed.
-export function Transcripts({ images }: { images: ImageRef[] }) {
+export function Transcripts({ images, generated = false }: { images: ImageRef[]; generated?: boolean }) {
   const read = images.filter((image) => image.transcript);
   if (!read.length) return null;
-  const names = attachmentNames(images);
+  const names = attachmentNames(images, generated);
   const by = [...new Set(read.map((image) => image.transcript!.label || image.transcript!.model))].join(", ");
   return (
     <details className="transcripts">

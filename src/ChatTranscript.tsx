@@ -50,9 +50,9 @@ function Turn({ message, current, canEdit, generating, onSelect, onEdit, onRetry
       <div className="chat-body">
         {message.summary && <span className="summary-label">Summary of earlier context</span>}
         {message.images?.length ? (
-          <div className="chat-images">{message.images.slice(0, 8).map((image) => <Thumbnail key={image.id} image={image} />)}</div>
+          <div className={`chat-images ${assistant ? "generated" : ""}`}>{message.images.slice(0, 8).map((image) => <Thumbnail key={image.id} image={image} generated={assistant} />)}</div>
         ) : null}
-        {message.images?.length ? <Transcripts images={message.images} /> : null}
+        {message.images?.length ? <Transcripts images={message.images} generated={assistant} /> : null}
         {message.files?.length ? <FileChips files={message.files} /> : null}
         {message.status === "pending" ? (
           <PendingDots message={message} />

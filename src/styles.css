@@ -1345,6 +1345,16 @@ p {
   object-fit: contain;
   background: var(--mist);
 }
+/* Images an answer generated are its content: shown large, whole. */
+.reading-images.generated {
+  grid-template-columns: 1fr;
+}
+.reading-images.generated:has(> .thumbnail + .thumbnail) {
+  grid-template-columns: 1fr 1fr;
+}
+.reading-images.generated > .thumbnail {
+  max-height: min(70vh, 720px);
+}
 .reading-actions {
   bottom: 10px;
   display: flex;
@@ -2150,6 +2160,9 @@ p {
 .chat-turn.answer .chat-body { padding: 4px 2px; }
 .chat-turn[data-status="complete"] { cursor: pointer; }
 .chat-images { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; margin-bottom: 8px; }
+.chat-images.generated { grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); }
+.chat-images.generated .thumbnail { max-height: min(70vh, 640px); }
+.chat-images.generated .thumbnail img { object-fit: contain; }
 .chat-website { height: min(62vh, 560px); margin-bottom: 12px; }
 .chat-actions { display: flex; align-items: center; gap: 4px; opacity: 0; transition: opacity 0.15s; }
 .chat-turn.prompt .chat-actions { justify-content: flex-end; }

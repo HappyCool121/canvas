@@ -42,12 +42,13 @@ export const TRUNCATED_TRANSCRIPT = "[Transcript cut at the length limit]";
 const page = (image: ImageRef) => image.docx ?? image.pdf;
 
 // How an image is named to the model and in the reader: its document page, or
-// its place among the plain images of its prompt ("image 2").
-export function attachmentNames(images: ImageRef[]): string[] {
+// its place among the plain images of its prompt ("image 2"), or of its answer
+// for images a model generated ("generated image 2").
+export function attachmentNames(images: ImageRef[], generated = false): string[] {
   let count = 0;
   return images.map((image) => {
     const source = page(image);
-    return source ? `${source.name.replace(/[\r\n]+/g, " ")}, page ${source.page}` : `image ${++count}`;
+    return source ? `${source.name.replace(/[\r\n]+/g, " ")}, page ${source.page}` : `${generated ? "generated image" : "image"} ${++count}`;
   });
 }
 
@@ -69,7 +70,7 @@ export function transcriptBlock(name: string, transcript: Transcript) {
 export function withTranscripts(history: HistoryMessage[]): HistoryMessage[] {
   return history.map(({ images, ...message }) => {
     if (!images?.length) return message;
-    const names = attachmentNames(images);
+    const names = attachmentNames(images, message.role === "assistant");
     const blocks = images.map((image, index) => {
       const name = names[index];
       if (!image.transcript) throw new Error(`${name} hasn’t been read yet. Retry to read it.`);

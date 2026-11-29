@@ -173,7 +173,7 @@ const freshApp = (connected = true, withPlan = false, steroids?: FakeCoS) => {
   }) : undefined;
   return createApp({
     fetcher, chatGPTPlan,
-    ...(steroids ? { cos: createCoSBridge({ directories: [steroids.directory], pollMs: 50, streamMs: 5_000 }) } : {}),
+    ...(steroids ? { cos: createCoSBridge({ directories: [steroids.directory], pollMs: 50, streamMs: 5_000, imageMs: 2_000, settleMs: 50 }) } : {}),
     connections: connected ? [{ id: "deepseek", key: "sk-synthetic-browser-test", baseUrl: "https://api.deepseek.com" } satisfies EnvConnection] : [],
     dataDir: path.join(process.env.CANVAS_DATA_DIR!, `run-${run}`),
   });
@@ -197,6 +197,13 @@ app.get("/test/cos/posts", (_req, res) =>
   res.json(cos?.requests.filter(r => r.method === "POST" && r.path === "/v1/inputs").map(r => r.body) ?? []));
 app.get("/test/cos/staged", (_req, res) =>
   res.json([...(cos?.staged.values() ?? [])].map(({ name, bytes }) => ({ name, size: bytes.length }))));
+// The next answers generate images (`?count=&shell=new&text=1`), as `cos-fixture.ts`'s ImageTurn says; `?off=1` stops it.
+app.post("/test/cos/image", (req, res) => {
+  if (cos) cos.behavior.image = req.query.off ? null : {
+    count: Number(req.query.count ?? 1), shell: req.query.shell === "new" ? "new" : "classic", text: req.query.text === "1",
+  };
+  res.json({ ok: true });
+});
 app.post("/test/cos/hold", (_req, res) => { if (cos) cos.behavior.reply = () => null; res.json({ ok: true }); });
 app.post("/test/cos/release", (_req, res) => {
   if (cos) {

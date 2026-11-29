@@ -62,7 +62,7 @@ export const COS_BUILD_URL = "https://github.com/HappyCool121/chat-on-steroids";
 // Failures that used up an attempt's outbox id; a retry sends with a new one.
 // Any other retry reuses the id, so an answer that may still arrive is waited
 // for instead of sent twice.
-export const COS_FRESH_ID = new Set(["cos_not_sent", "cos_turn_failed", "cos_chat_error", "cos_conflict", "cos_too_long"]);
+export const COS_FRESH_ID = new Set(["cos_not_sent", "cos_turn_failed", "cos_chat_error", "cos_conflict", "cos_too_long", "cos_images_unavailable"]);
 
 // Answers from before providers could be chosen were written by DeepSeek.
 export const LEGACY_PROVIDER = "deepseek";

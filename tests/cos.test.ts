@@ -11,8 +11,9 @@ import { cosDirectories, locate } from "../server/cos/locate";
 import { createHash } from "node:crypto";
 import { digest, followUpMessage, openingMessage, OPENING_NOTE, SUMMARY_OPENING_NOTE } from "../server/cos/transcript";
 import { ApiError } from "../server/provider";
-import { SUMMARY_PROMPT } from "../shared/graph";
-import type { ChatMessage, ProvidersState } from "../shared/types";
+import { newCanvas, SUMMARY_PROMPT } from "../shared/graph";
+import { withGeneratedNote } from "../shared/generated";
+import type { ChatMessage, Completion, ProvidersState } from "../shared/types";
 import { BRANCH_UNAVAILABLE, fakeCoS, type FakeCoS } from "./cos-fixture";
 
 const user = (content: string): ChatMessage => ({ role: "user", content });
@@ -25,7 +26,7 @@ const followUpText = (messages: ChatMessage[]) => followUpMessage(messages).text
 const staging = (cos: FakeCoS) => cos.requests.filter(r => r.method === "POST" && r.path === "/v1/attachments").map(r => r.body!);
 const uuid = () => crypto.randomUUID();
 const bridgeFor = (cos: FakeCoS, extra: Partial<Parameters<typeof createCoSBridge>[0]> = {}) =>
-  createCoSBridge({ directories: [cos.directory], pollMs: 10, streamMs: 2_000, errorMs: 200, ...extra });
+  createCoSBridge({ directories: [cos.directory], pollMs: 10, streamMs: 2_000, errorMs: 200, imageMs: 300, settleMs: 20, ...extra });
 const posts = (cos: FakeCoS) => cos.requests.filter(r => r.method === "POST" && r.path === "/v1/inputs").map(r => r.body!);
 async function using<T>(work: (cos: FakeCoS) => Promise<T>, options?: Parameters<typeof fakeCoS>[0]) {
   const cos = await fakeCoS(options);
@@ -530,6 +531,159 @@ test("disconnecting stops an answer Chat On Steroids is still writing", async ()
       assert.ok(cos.requests.some(r => r.method === "POST" && /\/v1\/sessions\/[^/]+\/stop$/.test(r.path)));
     } finally {
       await app.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+const imageReads = (cos: FakeCoS) => cos.requests.filter(r => r.method === "GET" && /\/images\/\d+$/.test(r.path));
+const previewOf = (cos: FakeCoS, sessionId: string, position: number) => cos.previews.get(`${sessionId}/${position}`)!;
+const imageRows = (cos: FakeCoS, sessionId: string) => cos.sessions.get(sessionId)!.events.filter(e => e.kind === "native_image");
+
+test("an answer brings back the images ChatGPT generated, with or without text", async () => {
+  await using(async cos => {
+    const bridge = bridgeFor(cos);
+    await bridge.connect();
+    const signal = AbortSignal.timeout(10_000);
+    // Text and two images, on ChatGPT's classic page.
+    cos.behavior.image = { count: 2, text: true };
+    const both = await bridge.generate({ model: "gpt-6", messages: [user("Draw two boats")], inputId: uuid(), signal });
+    assert.equal(both.content, "Answer to: Draw two boats");
+    const rows = imageRows(cos, both.cos.sessionId!);
+    assert.deepEqual(both.generated?.map(image => Buffer.from(image.data)), [previewOf(cos, both.cos.sessionId!, rows[0].position), previewOf(cos, both.cos.sessionId!, rows[1].position)]);
+    assert.deepEqual(both.generated?.map(({ mime, width, height }) => ({ mime, width, height })), [{ mime: "image/webp", width: 1, height: 1 }, { mime: "image/webp", width: 1, height: 1 }]);
+    // The digest covers the answer as Canvas will send it again: its text and a note.
+    assert.equal(both.cos.digest, digest([user("Draw two boats"), assistant(withGeneratedNote(both.content, 2))]));
+
+    // Only an image, on the classic page: an empty final answer comes with it.
+    cos.behavior.image = { count: 1 };
+    const classic = await bridge.generate({ model: "gpt-6", messages: [user("Draw a boat")], inputId: uuid(), signal });
+    assert.equal(classic.content, "");
+    assert.equal(classic.generated?.length, 1);
+    const final = cos.sessions.get(classic.cos.sessionId!)!.events.find(e => e.kind === "assistant_message")!;
+    assert.equal(classic.cos.messageId, final.messageId);
+
+    // Only an image, on ChatGPT's newer page: no answer text is recorded at all.
+    cos.behavior.image = { shell: "new" };
+    const prompt = [user("Draw a cat")];
+    const only = await bridge.generate({ model: "gpt-6", messages: prompt, inputId: uuid(), signal });
+    assert.equal(only.content, "");
+    assert.equal(only.generated?.length, 1);
+    assert.equal(only.cos.messageId, imageRows(cos, only.cos.sessionId!)[0].messageId);
+    assert.equal(only.cos.digest, digest([...prompt, assistant(withGeneratedNote("", 1))]));
+
+    // Below it, the chat continues with only the new prompt; a sibling branches at the image.
+    cos.behavior.image = null;
+    const context = [...prompt, assistant(withGeneratedNote("", 1))];
+    const next = await bridge.generate({ model: "gpt-6", messages: [...context, user("Make it blue")], parent: only.cos, inputId: uuid(), signal });
+    assert.equal(next.cos.sessionId, only.cos.sessionId);
+    assert.deepEqual(posts(cos).at(-1), { id: posts(cos).at(-1)!.id, sessionId: only.cos.sessionId, plain: true, text: "Make it blue", model: "gpt-6", reasoningEffort: "medium" });
+    assert.equal(next.generated, undefined);
+    assert.equal(next.cos.digest, digest([...context, user("Make it blue"), assistant(next.content)]));
+    const sibling = await bridge.generate({ model: "gpt-6", messages: [...context, user("Make it red")], parent: only.cos, inputId: uuid(), signal });
+    assert.equal((posts(cos).at(-1)!.branch as { messageId?: string } | undefined)?.messageId, only.cos.messageId);
+    assert.equal(sibling.content, "Answer to: Make it red");
+  });
+});
+
+test("images CoS is still copying are waited for, and a retry reads them without sending again", async () => {
+  await using(async cos => {
+    const bridge = bridgeFor(cos);
+    await bridge.connect();
+    const signal = AbortSignal.timeout(10_000);
+    // Kept a little after the turn ends: still part of the answer.
+    cos.behavior.image = { shell: "new", lagMs: 100 };
+    const late = await bridge.generate({ model: "gpt-6", messages: [user("Draw")], inputId: uuid(), signal });
+    assert.equal(late.generated?.length, 1);
+
+    // Kept after the wait: a retry with the same attempt reads it, and nothing is sent twice.
+    cos.behavior.image = { shell: "new", lagMs: 600 };
+    const inputId = uuid();
+    await rejects(bridge.generate({ model: "gpt-6", messages: [user("Draw slowly")], inputId, signal }), "cos_images_pending");
+    const sent = posts(cos).length;
+    await new Promise(resolve => setTimeout(resolve, 400));
+    const retried = await bridge.generate({ model: "gpt-6", messages: [user("Draw slowly")], inputId, signal });
+    assert.equal(retried.generated?.length, 1);
+    assert.equal(posts(cos).length, sent);
+
+    // A busy image read is tried again.
+    cos.behavior.image = { count: 1, text: true };
+    cos.behavior.imageBusy = 2;
+    const busy = await bridge.generate({ model: "gpt-6", messages: [user("Draw again")], inputId: uuid(), signal });
+    assert.equal(busy.generated?.length, 1);
+    assert.equal(cos.behavior.imageBusy, 0);
+  });
+});
+
+test("an image CoS couldn't keep is left out, and an answer with nothing left asks ChatGPT again", async () => {
+  await using(async cos => {
+    const bridge = bridgeFor(cos);
+    await bridge.connect();
+    const signal = AbortSignal.timeout(10_000);
+    // Storage full: the text is saved alone, with the digest of a text answer.
+    cos.behavior.image = { count: 1, text: true, preview: "quota" };
+    const text = await bridge.generate({ model: "gpt-6", messages: [user("Draw")], inputId: uuid(), signal });
+    assert.equal(text.content, "Answer to: Draw");
+    assert.equal(text.generated, undefined);
+    assert.equal(text.cos.digest, digest([user("Draw"), assistant(text.content)]));
+    assert.equal(imageReads(cos).length, 0);
+    // Nothing left at all.
+    cos.behavior.image = { shell: "new", preview: "quota" };
+    await rejects(bridge.generate({ model: "gpt-6", messages: [user("Draw")], inputId: uuid(), signal }), "cos_images_unavailable");
+    // An image the page hasn't drawn yet may still be kept: it is waited for, not left out.
+    cos.behavior.image = { shell: "new", preview: "not_loaded" };
+    await rejects(bridge.generate({ model: "gpt-6", messages: [user("Draw")], inputId: uuid(), signal }), "cos_images_pending");
+  });
+});
+
+test("a Chat On Steroids build without generated images is followed as before", async () => {
+  await using(async cos => {
+    const bridge = bridgeFor(cos);
+    await bridge.connect();
+    const signal = AbortSignal.timeout(10_000);
+    cos.behavior.image = { count: 1, text: true };
+    const answer = await bridge.generate({ model: "gpt-6", messages: [user("Draw")], inputId: uuid(), signal });
+    assert.equal(answer.content, "Answer to: Draw");
+    assert.equal(answer.generated, undefined);
+    cos.behavior.image = { shell: "new" };
+    await rejects(bridge.generate({ model: "gpt-6", messages: [user("Draw")], inputId: uuid(), signal }), "cos_turn_failed");
+    assert.ok(cos.requests.every(r => !r.path.includes("native_image") && !/\/images\//.test(r.path)));
+  }, { images: false });
+});
+
+test("the API stores an answer's generated images before returning it, so its canvas saves", async () => {
+  await using(async cos => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "canvas-cos-images-"));
+    try {
+      const app = await start(cos, dataDir);
+      await app.request("/api/providers/cos", "POST", {});
+      cos.behavior.image = { count: 2, text: true };
+      const response = await app.request("/api/chat", "POST", {
+        canvasId: "canvas-1", requestId: "answer-1", provider: "cos", model: "gpt-6", messages: [user("Draw")], inputId: uuid(),
+      });
+      assert.equal(response.status, 200);
+      const completion = await response.json() as Completion & { generated?: unknown };
+      assert.equal(completion.generated, undefined);
+      assert.equal(completion.images?.length, 2);
+      const session = completion.cos!.sessionId!;
+      const rows = imageRows(cos, session);
+      for (const [index, image] of completion.images!.entries()) {
+        const bytes = previewOf(cos, session, rows[index].position);
+        assert.match(image.id, /^generated-[0-9a-f]{48}$/);
+        assert.deepEqual({ ...image, id: undefined }, { id: undefined, mime: "image/webp", bytes: bytes.length, width: 1, height: 1 });
+        const stored = await app.request(`/api/workspace/attachments/${image.id}`);
+        assert.equal(stored.headers.get("content-type"), "image/webp");
+        assert.ok(Buffer.from(await stored.arrayBuffer()).equals(bytes));
+      }
+      // The answer saves with its images, as the client saves it.
+      const canvas = newCanvas();
+      canvas.messages = [
+        { id: "prompt-1", role: "user", content: "Draw", parentId: null, position: { x: 0, y: 0 }, createdAt: 1, status: "complete" },
+        { id: "answer-1", role: "assistant", content: completion.content, parentId: "prompt-1", position: { x: 0, y: 300 }, createdAt: 2, status: "complete", images: completion.images },
+      ];
+      assert.equal((await app.request(`/api/workspace/canvases/${canvas.id}`, "PUT", canvas)).status, 200);
+      await app.close();
+    } finally {
       await rm(dataDir, { recursive: true, force: true });
     }
   });

@@ -2439,6 +2439,53 @@ test("Chat On Steroids answers through its chats: follow-ups continue a chat, br
   }
 });
 
+test("Chat On Steroids answers with the images ChatGPT generated, saves them, and continues its chat below them without DeepSeek", { timeout: 60_000 }, async () => {
+  const { context, page, errors } = await newPage(browser, "/test/reset?key=none&cos=1");
+  const posts = async () => (await fetch(origin + "/test/cos/posts")).json();
+  try {
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Connect a provider to send" }).click();
+    const dialog = page.getByRole("dialog", { name: "Connect a provider." });
+    const card = dialog.getByRole("region", { name: "Use ChatGPT through Chat On Steroids" });
+    await card.getByRole("button", { name: "Connect Chat On Steroids" }).click();
+    await card.getByText("Connected", { exact: true }).waitFor();
+    await dialog.getByRole("button", { name: "Close provider settings" }).click();
+    await page.getByRole("button", { name: "Model: GPT-6" }).waitFor();
+
+    // ChatGPT's newer page records no text for an answer that is only an image.
+    await fetch(origin + "/test/cos/image?shell=new", { method: "POST" });
+    await send(page, "Draw a boat", 1);
+    const answer = page.locator('[data-role="assistant"][data-status="complete"]');
+    await answer.locator('.bubble-images img[alt="Generated image"]').waitFor();
+    let [saved] = await savedCanvas(page);
+    const made = saved.messages.find((m) => m.role === "assistant");
+    assert.equal(made.content, "");
+    assert.equal(made.images.length, 1);
+    assert.match(made.images[0].id, /^generated-[0-9a-f]{48}$/);
+    assert.deepEqual({ mime: made.images[0].mime, width: made.images[0].width, height: made.images[0].height }, { mime: "image/webp", width: 1, height: 1 });
+    await selectMessage(page, made.id);
+    await page.locator('.reading-images.generated img[alt="Generated image"]').waitFor();
+    await page.screenshot({ path: "output/playwright/cos-generated-image.png" });
+
+    // Below it, the same ChatGPT chat gets only the new prompt. Its images are
+    // never read as text, so no DeepSeek is needed to send.
+    await fetch(origin + "/test/cos/image?off=1", { method: "POST" });
+    assert.equal(await page.getByText(/reads images and pages as text|so DeepSeek Flash can read attachments/).count(), 0);
+    await send(page, "Make it blue", 2);
+    const sent = await posts();
+    assert.deepEqual(sent.map((p) => [p.sessionId ?? null, p.text]), [[null, "Draw a boat"], [sent[0].id, "Make it blue"]]);
+
+    // The image stays with the answer after a reload.
+    await page.reload();
+    await page.locator('[data-role="assistant"][data-status="complete"] .bubble-images img[alt="Generated image"]').waitFor();
+    [saved] = await savedCanvas(page);
+    assert.deepEqual(saved.messages.filter((m) => m.role === "assistant").map((m) => m.cos.sessionId), [sent[0].id, sent[0].id]);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
 test("without DeepSeek, Chat On Steroids asks for it to read images; with Reading attachments off, CoS uploads them itself", { timeout: 60_000 }, async () => {
   const { context, page, errors } = await newPage(browser, "/test/reset?key=none&cos=1");
   try {

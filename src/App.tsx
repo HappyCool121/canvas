@@ -17,7 +17,7 @@ import { PlanRetryDialog } from "./PlanRetryDialog";
 import { api } from "./api";
 import { ancestorPath, contextTokens, visualParent } from "../shared/graph";
 import { CHATGPT_PLAN, CHATGPT_PLAN_NAME, COS, COS_NAME, REASONING_KEY, modelKey, parseModelKey, parseReasoning, unknownModel, type ModelInfo } from "../shared/models";
-import type { Canvas, Message, PlanIssue, ProvidersState } from "../shared/types";
+import type { Canvas, ImageRef, Message, PlanIssue, ProvidersState } from "../shared/types";
 import { DEFAULT_TRANSCRIBER, parseTranscriber, TRANSCRIBER_KEY, transcribes } from "../shared/transcripts";
 import { ReadingContext } from "./reading";
 
@@ -40,19 +40,17 @@ function store(key: string, value: string) {
   }
 }
 
-// Images in the conversation the next prompt continues.
-function branchImageCount(canvas: Canvas) {
+// Images in the conversation the next prompt continues. Chat On Steroids gets
+// a note in place of images an answer generated, so those aren't sent or read.
+function branchImages(canvas: Canvas, cos: boolean): ImageRef[] {
   const contextId = canvas.editingId
     ? (canvas.messages.find((m) => m.id === canvas.editingId)?.parentId ??
       null)
     : canvas.draftParentId;
   try {
-    return ancestorPath(canvas, contextId, true).reduce(
-      (count, m) => count + (m.images?.length ?? 0),
-      0,
-    );
+    return ancestorPath(canvas, contextId, true).flatMap((m) => (cos && m.role === "assistant" ? [] : m.images ?? []));
   } catch {
-    return 0;
+    return [];
   }
 }
 
@@ -398,9 +396,9 @@ export default function App() {
                   providers={providers.connected.filter(c => c.id !== CHATGPT_PLAN && c.id !== COS).map(c => ({ id: c.id, name: providerName(c.id) }))}
                   connected={modelConnected(model)}
                   onConnect={() => openProviders()}
-                  branchImages={branchImageCount(canvas)}
+                  branchImages={branchImages(canvas, model.provider === COS).length}
                   reader={reader}
-                  branchBytes={ancestorPath(canvas, canvas.editingId ? canvas.messages.find(m => m.id === canvas.editingId)?.parentId ?? null : canvas.draftParentId, true).flatMap(m => m.images ?? []).reduce((sum, image) => sum + (image.bytes ?? 0), 0)}
+                  branchBytes={branchImages(canvas, model.provider === COS).reduce((sum, image) => sum + (image.bytes ?? 0), 0)}
                   textarea={composer}
                   onDraft={(draft) =>
                     void workspace.update(canvas.id, (c) => ({ ...c, draft }))

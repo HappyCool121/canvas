@@ -63,7 +63,7 @@ export function ReadingPanel({
         {showWebsite ? <WebsiteFrame page={website} title="Website from this answer" /> : <>
         {message.summary && <p className="summary-label">Summary of earlier context</p>}
         {message.images?.length ? (
-          <div className="reading-images">
+          <div className={`reading-images ${assistant ? "generated" : ""}`}>
             {groupAttachments(message.images).map(({ id, name, images }) => (
               name ? (
                 <div className="reading-pdf" key={id}>
@@ -72,11 +72,11 @@ export function ReadingPanel({
                     {images.map((image) => <Thumbnail key={image.id} image={image} />)}
                   </div>
                 </div>
-              ) : <Thumbnail key={id} image={images[0]} />
+              ) : <Thumbnail key={id} image={images[0]} generated={assistant} />
             ))}
           </div>
         ) : null}
-        {message.images?.length ? <Transcripts images={message.images} /> : null}
+        {message.images?.length ? <Transcripts images={message.images} generated={assistant} /> : null}
         {message.files?.length ? <FileViews files={message.files} /> : null}
         {message.content && <Markdown content={message.content} />}
         {message.truncated && (

@@ -275,7 +275,7 @@ const MessageNode = memo(function MessageNode({ data, selected }: NodeProps<Mess
       {m.images?.length ? (
         <div className="bubble-images">
           {m.images.slice(0, 4).map((image) => (
-            <Thumbnail key={image.id} image={image} />
+            <Thumbnail key={image.id} image={image} generated={assistant} />
           ))}
         </div>
       ) : null}
